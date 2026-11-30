@@ -48,6 +48,7 @@ PHY.WRW, without an address, as the vendor tracer prints wl's wide reads.
 """
 import argparse
 import collections
+import datetime
 import re
 import struct
 import sys
@@ -287,7 +288,8 @@ def parse_ftrace(path, keep_delay=False):
 
 
 QEMU_VFIO_LINE = re.compile(
-    r"^(?:\d+@(?P<ts>\d+\.\d+):)?(?P<ev>vfio_region_read|vfio_region_write|vfio_pci_write_config)"
+    r"^(?:\d+@(?P<ts>\d+\.\d+):|(?P<iso>\d{4}-\d\d-\d\dT[\d:.]+Z) )?"
+    r"(?P<ev>vfio_region_read|vfio_region_write|vfio_pci_write_config)"
     r"\s+\((?P<args>[^)]*)\)(?: = 0x(?P<ret>[0-9a-f]+))?")
 
 
@@ -295,9 +297,10 @@ def parse_qemu_vfio(path):
     """Accesses of a device passed through to a QEMU guest, as QEMU's trace
     events vfio_region_read, vfio_region_write and vfio_pci_write_config
     log them with -device vfio-pci,x-no-mmap=on, which keeps every BAR0
-    access in QEMU. The timestamps are there with -msg timestamp=on, and
-    the lines without one take the last's. Region 0 is BAR0; its offsets
-    are the device's. A config write is an Op of kind 'C', as in ftrace."""
+    access in QEMU. The timestamps are there with -msg timestamp=on, as
+    pid@seconds (QEMU 8) or in ISO 8601 (QEMU 10), and the lines without
+    one take the last's. Region 0 is BAR0; its offsets are the device's. A
+    config write is an Op of kind 'C', as in ftrace."""
     ts = 0.0
     for line in open(path):
         m = QEMU_VFIO_LINE.match(line)
@@ -305,6 +308,9 @@ def parse_qemu_vfio(path):
             continue
         if m["ts"]:
             ts = float(m["ts"])
+        elif m["iso"]:
+            ts = datetime.datetime.strptime(m["iso"], "%Y-%m-%dT%H:%M:%S.%fZ").replace(
+                tzinfo=datetime.timezone.utc).timestamp()
         args = [a.strip() for a in m["args"].split(",")]
         if m["ev"] == "vfio_pci_write_config":
             off, val = int(args[1].lstrip("@"), 16), int(args[2], 16)
