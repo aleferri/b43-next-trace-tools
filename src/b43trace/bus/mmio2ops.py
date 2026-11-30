@@ -1,6 +1,6 @@
 """Decode a bus-level capture of a PCIe BCMA wireless chip into op classes.
 
-Six capture formats, the same device traffic:
+Seven capture formats, the same device traffic:
 
     mmiotrace     the Linux kernel's mmiotrace text, taken on an x86 host
                   (router-data/archer-t5e);
@@ -16,7 +16,9 @@ Six capture formats, the same device traffic:
                   buffer prints them, plus osl_pci_write_config
                   (router-data/macbookair6-1, the wl-firstload and wl-tx ones);
     wl-diag       the same accessors and config writes in the records of
-                  device/wl-diag/x86_64/, loaded with bus=1.
+                  device/wl-diag/x86_64/, loaded with bus=1;
+    qemu-vfio     QEMU's vfio trace events of the chip passed through to a
+                  guest: BAR0's accesses and the config writes.
 
 The trace is the raw MMIO traffic on BAR0 (16 KiB, PCIe gen2 layout):
 
@@ -28,10 +30,10 @@ The trace is the raw MMIO traffic on BAR0 (16 KiB, PCIe gen2 layout):
 The window moves through PCI config space, which mmiotrace does not record,
 so the core behind the sliding window is inferred: unambiguous register
 offsets (chipcommon OTP/SROM/PMU words, D11 PHY/radio/SHM ports, ...) set
-the state, ambiguous ones inherit it. The ftrace and wl-diag captures record
-the config writes: there the window is known, the cores come from the EROM
-the driver reads, and an access to a core other than chipcommon and D11 is
-CORE.*.
+the state, ambiguous ones inherit it. The ftrace, wl-diag and qemu-vfio
+captures record the config writes: there the window is known, the cores come
+from the EROM the driver reads, and an access to a core other than
+chipcommon and D11 is CORE.*.
 The other config writes are PCICFG.WR.
 
 Output lines follow the vendor capture format read by tracelib.py:
@@ -284,10 +286,43 @@ def parse_ftrace(path, keep_delay=False):
         yield Op(ts, kind, width, addr if kind in "CD" else addr - base, val)
 
 
+QEMU_VFIO_LINE = re.compile(
+    r"^(?:\d+@(?P<ts>\d+\.\d+):)?(?P<ev>vfio_region_read|vfio_region_write|vfio_pci_write_config)"
+    r"\s+\((?P<args>[^)]*)\)(?: = 0x(?P<ret>[0-9a-f]+))?")
+
+
+def parse_qemu_vfio(path):
+    """Accesses of a device passed through to a QEMU guest, as QEMU's trace
+    events vfio_region_read, vfio_region_write and vfio_pci_write_config
+    log them with -device vfio-pci,x-no-mmap=on, which keeps every BAR0
+    access in QEMU. The timestamps are there with -msg timestamp=on, and
+    the lines without one take the last's. Region 0 is BAR0; its offsets
+    are the device's. A config write is an Op of kind 'C', as in ftrace."""
+    ts = 0.0
+    for line in open(path):
+        m = QEMU_VFIO_LINE.match(line)
+        if not m:
+            continue
+        if m["ts"]:
+            ts = float(m["ts"])
+        args = [a.strip() for a in m["args"].split(",")]
+        if m["ev"] == "vfio_pci_write_config":
+            off, val = int(args[1].lstrip("@"), 16), int(args[2], 16)
+            yield Op(ts, "C", int(args[3].split("=")[1], 16), off, val)
+            continue
+        region, _, off = args[0].rpartition(":region")[2].partition("+")
+        if region != "0":
+            continue
+        if m["ev"] == "vfio_region_write":
+            yield Op(ts, "W", int(args[2]), int(off, 16), int(args[1], 16))
+        else:
+            yield Op(ts, "R", int(args[1]), int(off, 16), int(m["ret"], 16))
+
+
 PARSERS = {"mmiotrace": parse_mmiotrace, "wl-mmio-trap": parse_wl_mmio_trap,
            "wl-mmio-trap-arm": parse_wl_mmio_trap_arm,
            "bpftrace": parse_bpftrace, "ftrace": parse_ftrace,
-           "wl-diag": parse_wl_diag}
+           "wl-diag": parse_wl_diag, "qemu-vfio": parse_qemu_vfio}
 
 
 def guess_format(path):
@@ -297,6 +332,8 @@ def guess_format(path):
         text = head.decode("ascii")
     except UnicodeDecodeError:
         return "wl-mmio-trap"
+    if "vfio_" in text:
+        return "qemu-vfio"
     # Both are ftrace buffers; mmiotrace names its own tracer.
     if text.startswith("# tracer:") and not text.startswith("# tracer: mmiotrace"):
         return "ftrace"
