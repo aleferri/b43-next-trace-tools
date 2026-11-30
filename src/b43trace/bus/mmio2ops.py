@@ -116,15 +116,17 @@ Op = collections.namedtuple("Op", "ts kind width off val")
 
 
 def parse_mmiotrace(path):
-    """Accesses of an mmiotrace capture. BAR0 is where its MAP line put it,
-    or the archer-t5e's BAR0 if the capture has none."""
-    base = BAR0
+    """Accesses of an mmiotrace capture. BAR0 is where its first MAP line put
+    it, or the archer-t5e's BAR0 if the capture has none; the accesses of
+    another mapping, another device's that the tracer caught too, are not
+    the chip's."""
+    base, bar0_map = BAR0, None
     for line in open(path):
-        if line.startswith("MAP "):
-            base = int(line.split()[3], 16)
-        if line[0] not in "RW":
-            continue
         f = line.split()
+        if f[0] == "MAP" and bar0_map is None:
+            bar0_map, base = f[2], int(f[3], 16)
+        if f[0] not in ("R", "W") or (bar0_map is not None and f[3] != bar0_map):
+            continue
         yield Op(float(f[2]), f[0], int(f[1]), int(f[4], 16) - base, int(f[5], 16))
 
 
