@@ -1,0 +1,1 @@
+obj-m += efw_monitor_dbg.o

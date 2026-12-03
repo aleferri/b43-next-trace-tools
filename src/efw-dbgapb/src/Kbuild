@@ -1,0 +1,2 @@
+obj-m += efw_dbgapb.o
+efw_dbgapb-objs := efw_dbgapb_main.o erom_walk.o
