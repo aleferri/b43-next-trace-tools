@@ -626,6 +626,9 @@ def erom_cores(words):
         tag = w & 0xe
         if tag == 0xe:
             break
+        if not w & 1:
+            i += 1
+            continue
         if (w & 0x6) == 4:
             kind = {0: "slave", 0x40: "bridge", 0x80: "swrap", 0xc0: "mwrap"}[w & 0xc0]
             addr = w & ~0xfff

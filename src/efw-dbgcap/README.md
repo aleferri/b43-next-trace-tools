@@ -7,7 +7,7 @@ nothing. This one targets the A7.
 
 Two pieces:
 
-- `probe/` — a 512-byte position-independent Thumb-2 blob that runs **on the
+- `probe/` — a 776-byte position-independent Thumb-2 blob that runs **on the
   A7**. Part 1 reads its own debug registers through CP14/CP15: DBGDIDR,
   DBGDRAR, DBGDSAR, DBGDSCR, DBGAUTHSTATUS, DBGOSLSR, plus MIDR to confirm the
   core; the CP14 encodings are the same on ARMv7-A and ARMv7-R. Part 2 is the
@@ -108,8 +108,8 @@ over the instruction (what Linux does), costs two.
 The decoder here covers the 16-bit `STR`/`LDR rT,[rN,#imm5*4]` the test uses,
 in both directions: a load has to be delivered into its destination register,
 which is why the handler spills the whole frame. Anything else sets
-`emu_fail`. A real tracer needs the rest of the load/store forms, and the
-mismatch-breakpoint path as a fallback for what it cannot decode.
+`emu_fail`. `efw-monitor-dbg` does not emulate: it steps over each access
+with a breakpoint on the next instruction, which needs no decoder.
 
 `wp_hits == 3` (two stores, one load) with `emu_fail == 0` and the cell
 holding `0x5a5a5a5a` is the result that says the loop holds in both
@@ -205,7 +205,8 @@ What a watchpoint cannot see, whatever the region:
 
 ## What the stock firmware does at reset (4366c, linux-firmware 10.28.2)
 
-Read out of `brcmfmac4366c-pcie.bin`, because a tracer has to hook into it:
+Read out of `brcmfmac4366c-pcie.bin` (r769115, FWID 01-d2cbb8fd), because a
+tracer has to hook into it:
 
 - The image begins with **two identical copies** of an 8-entry ARM vector
   table, at image +0x00 and +0x20, encoded to execute **at address 0**.
@@ -214,23 +215,24 @@ Read out of `brcmfmac4366c-pcie.bin`, because a tracer has to hook into it:
 - The startup at 0x200080 does, first thing:
   `ldr.w r8,[pc,#0x44]` (= 0x00200020) / `mov.w r9,#0` /
   `ldm.w r8!,{r0-r7}` / `stm.w r9!,{r0-r7}` — it **copies the second table
-  to address 0**. That table is the live one.
-- It then sets FIQ mode with sp = 0x002b5120, switches to SVC, and branches
-  to 0x002051f8.
+  to address 0**. That table is the live one; its Data and Prefetch Abort
+  handlers are at 0x204e50 and 0x204e30.
+- It then sets the FIQ stack (sp = 0x2b5100), switches to SVC and jumps to
+  0x205038, which finds its cores in the EROM, zeroes the BSS
+  (0x2bcad0–0x2c8c6c), copies the NVRAM from the top of RAM to 0x3034c0 and
+  puts the IRQ and SVC stacks at the top of RAM. No Abort-mode stack is set.
+- The heap is created by `hnd_arena_init(0x311984, stack - 512)`, the base
+  taken from the literal at image +0xe6f34. The areas between the BSS and
+  0x311984 (attach-time code and data) are added to it after init.
 - The image contains **no write to VBAR** anywhere, and SCTLR.V reads 0, so
   the vectors stay at 0 for the life of the firmware.
 
-So a data-abort hook is one word: patch image **+0x30** (the Data Abort entry
-of the table that gets copied), with a `b.w` encoded for execution at address
-0x10. The firmware's own handler, for reference, is at 0x204450.
+So the hooks are the reset word and the two abort entries of the table that
+gets copied, and the room for a tracer is made by moving the heap base:
+`efw-monitor-dbg` does exactly that.
 
-Arming the watchpoint before the firmware runs is the other half: point the
-reset word at `tcm+0` to a trampoline that clears the OS Lock, sets MDBGen
-and DBGWCR/DBGWVR, then branches on to 0x200080.
-
-`mapscan=1` answers where that code and its ring buffer can live: it writes
-and restores one word per range below rambase, reporting which are RAM. The
-firmware uses only 0x00–0x1f down there.
+`mapscan=1` reports which ranges below rambase are RAM: it writes and
+restores one word per range. The firmware uses only 0x00–0x1f down there.
 
 ## rambase: an offset into BAR2, taken from the chip-id
 
@@ -296,8 +298,9 @@ What is **chip-specific and must be confirmed**:
 
 ## Build
 
-With the OpenWrt 25.12.6 SDK for bcm53xx/generic, drop this directory in as
-`package/kernel/efw-dbgcap`, then:
+With the OpenWrt 25.12.6 SDK for bcm53xx/generic, drop this directory and
+`../efw-common` in as `package/kernel/efw-dbgcap` and
+`package/kernel/efw-common`, then:
 
 ```sh
 make defconfig

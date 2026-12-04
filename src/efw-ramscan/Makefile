@@ -20,6 +20,11 @@ define KernelPackage/efw-ramscan/description
  Read-only, and meant to run with brcmfmac loaded. See README.
 endef
 
+define Build/Prepare
+	$(call Build/Prepare/Default)
+	$(CP) $(CURDIR)/../efw-common/. $(PKG_BUILD_DIR)/
+endef
+
 define Build/Compile
 	$(KERNEL_MAKE) M="$(PKG_BUILD_DIR)" modules
 endef

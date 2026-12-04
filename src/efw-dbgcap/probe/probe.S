@@ -72,11 +72,12 @@
  *   +4  MIDR   +8 DBGDIDR  +12 DBGDRAR  +16 DBGDSAR  +20 DBGDSCR
  *   +24 DBGAUTHSTATUS   +28 progress (which step was in flight on a fault)
  *   +32 DBGOSLSR  +36 SCTLR  +40 CPSR at entry  +44 DBGDSCRext readback
- *   +48 wp_status (0=not reached, 0xDEB0WP.. see below)  +52 wp_hits
+ *   +48 wp_status (0=not reached, 0xDEB0BEEF=done)  +52 wp_hits
  *   +56 DFAR  +60 DFSR  +64 LR_abt  +68 SPSR_abt
  *   +72 cell in handler  +76 cell after  +80 wp_pc
+ *   +84 DBGWFAR before  +88 DBGWFAR in the handler  +92 emu_fail
+ *   +96 cell (8-byte aligned, the watched doubleword)
  *   +104 backplane address to read (host writes)  +108 what we read there
- *   +88 cell (8-byte aligned, the watched doubleword)
  */
 	.syntax unified
 	.cpu cortex-a7

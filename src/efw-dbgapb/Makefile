@@ -22,6 +22,11 @@ define KernelPackage/efw-dbgapb/description
  host-side counterpart of efw-dbgcap. See README.
 endef
 
+define Build/Prepare
+	$(call Build/Prepare/Default)
+	$(CP) $(CURDIR)/../efw-common/. $(PKG_BUILD_DIR)/
+endef
+
 define Build/Compile
 	$(KERNEL_MAKE) M="$(PKG_BUILD_DIR)" modules
 endef

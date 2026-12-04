@@ -4,6 +4,7 @@
  *
  * Descriptor words, by the low bits:
  *   (w & 0xe) == 0xe : terminator, ends the EROM.
+ *   !(w & 1)         : not valid, stepped over one word (as bcma does).
  *   (w & 0x6) == 4   : address descriptor. base = w & ~0xfff; kind = w[7:6]
  *                      (0 slave, 1 bridge, 2 swrap, 3 mwrap). If w&8, a
  *                      64-bit base: the next word is the high 32 bits.
@@ -64,6 +65,11 @@ int erom_walk(erom_read_fn read, void *rctx,
 
 		if ((w & 0xe) == 0xe)		/* terminator */
 			break;
+
+		if (!(w & 1)) {			/* not valid */
+			i++;
+			continue;
+		}
 
 		if ((w & 0x6) == 4) {		/* address descriptor */
 			u32 base = w & ~0xfffu;

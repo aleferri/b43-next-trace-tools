@@ -21,6 +21,11 @@ define KernelPackage/efw-dbgcap/description
  while a driver is bound. See README.
 endef
 
+define Build/Prepare
+	$(call Build/Prepare/Default)
+	$(CP) $(CURDIR)/../efw-common/. $(PKG_BUILD_DIR)/
+endef
+
 define Build/Compile
 	$(KERNEL_MAKE) M="$(PKG_BUILD_DIR)" modules
 endef

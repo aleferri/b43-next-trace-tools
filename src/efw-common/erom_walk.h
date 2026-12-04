@@ -1,9 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
  * Pure SI EROM walker: no kernel, no MMIO, no window logic. It reads the
- * EROM one 32-bit word at a time through a caller-supplied reader, so the
- * module drives it with ioread32 over a slid BAR0 window and the host test
- * drives it with an array. One body, two callers.
+ * EROM one 32-bit word at a time through a caller-supplied reader; the
+ * modules drive it with ioread32 over a slid BAR0 window (efw_bp.c).
  *
  * The descriptor format and the emitted fields mirror erom_cores() in
  * src/b43trace/bus/mmio2ops.py exactly; see that function for the authority.

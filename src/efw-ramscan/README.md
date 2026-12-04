@@ -1,13 +1,11 @@
 # efw-ramscan — find dongle RAM the running firmware does not use
 
-A tracer running on the chip's Cortex-A7 needs somewhere for its handler and
-its ring buffer. nexmon answers this per firmware version with a hand-found
-`PATCHSTART` (for the 4366c0 / 10_10_122_20 it is 16 KiB at 0x2C3394, carved
-out of the area reclaimed after the ucode upload). For a firmware nobody has
-characterised there is no such constant, and guessing means landing in the
-heap.
-
-This measures it instead, and only ever reads.
+Code running on the chip's Cortex-A7 needs somewhere to live. nexmon answers
+this per firmware version with a hand-found `PATCHSTART` (for the 4366c0 /
+10_10_122_20 it is 16 KiB at 0x2C3394, carved out of the area reclaimed after
+the ucode upload). `efw-monitor-dbg` does not need it: it moves the start of
+the firmware's heap instead. This module shows which RAM the running firmware
+writes, and only ever reads.
 
 BAR2 is a linear window onto dongle memory with no window register, so reading
 it disturbs nothing. Unlike `efw-dbgcap` and `efw-dbgapb`, this module is meant
@@ -16,12 +14,12 @@ twice, `delay_ms` apart, and classifies each:
 
 | | |
 |---|---|
-| `zero` | all zero in both passes — never written since load |
+| `zero` | all zero in both passes — nothing non-zero written while watched (BSS or free heap can look like this) |
 | `unchanged` | same checksum, not all zero — code or constant data |
 | `changed` | checksum moved — live memory |
 
-A run of `zero` pages above the end of the firmware image is a candidate patch
-region.
+A `zero` run is not free memory: free heap is zero until the allocator hands
+it out.
 
 ## Usage
 
@@ -54,9 +52,16 @@ watched. So:
 
 - run it under load, and repeat with different traffic (a scan, an
   association, a large transfer) before trusting a region;
-- prefer a candidate in the middle of a large `zero` run, away from the edges
-  of whatever the firmware is allocating;
-- the top of RAM is where brcmfmac puts the NVRAM, so expect a small
-  `unchanged` region there and stay below it.
+- the top of RAM holds the NVRAM brcmfmac writes there and, just below it,
+  the firmware's IRQ and SVC stacks.
+
+BAR2 is read only while brcmfmac is bound (it refuses otherwise): after
+`rmmod brcmfmac` the chip can have SYS_MEM in reset.
 
 A `changed` region is live, a `zero` region is merely untouched so far.
+
+## Build
+
+With the OpenWrt 25.12.6 SDK for bcm53xx/generic, drop this directory and
+`../efw-common` in as `package/kernel/efw-ramscan` and
+`package/kernel/efw-common`, then `make package/efw-ramscan/compile V=s`.

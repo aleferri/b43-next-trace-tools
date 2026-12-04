@@ -57,21 +57,11 @@
 #include <linux/io.h>
 #include <linux/delay.h>
 
-#include "erom_walk.h"
+#include "efw_bp.h"
+#include "efw_pci.h"
 #include "probe_blob.h"
 
 #define DRV "efw_dbgcap"
-
-#define BCM_VENDOR		0x14e4
-#define PCI_BAR0_WIN		0x80
-#define CC_BACKPLANE_BASE	0x18000000u
-#define CC_EROMPTR		0xfc
-#define WIN_CORE_SIZE		0x1000u
-
-#define ARMCA7_COREID		0x847
-#define SYSMEM_COREID		0x849
-#define PCIE2_COREID		0x83c
-#define D11_COREID		0x812
 
 /* PCIe2 core: indirect access to its config space, and the register
  * brcmf_pcie_attach rewrites because the BAR2 window "may not be sized
@@ -79,15 +69,6 @@
 #define PCIE2_CONFIGADDR	0x120
 #define PCIE2_CONFIGDATA	0x124
 #define PCIE2_CFG_BAR1_WIN	0x4e0
-
-/* bcma wrapper register offsets and IOCTL bits, the long-stable bcma ABI
- * (include/linux/bcma/bcma_regs.h); ARMCR4_IOCTL_CPUHALT is brcmfmac's. */
-#define BCMA_IOCTL		0x408
-#define BCMA_RESET_CTL		0x800
-#define BCMA_RESET_CTL_RESET	0x1
-#define BCMA_IOCTL_CLK		0x1	/* clock enable */
-#define BCMA_IOCTL_FGC		0x2	/* force gated clock */
-#define ARMCR4_IOCTL_CPUHALT	0x20	/* hold the A7 halted */
 
 static u32 rambase;	/* code RAM offset in BAR2; 0 = from the chip-id */
 module_param(rambase, uint, 0444);
@@ -100,8 +81,7 @@ MODULE_PARM_DESC(rambase,
 static bool mapscan;
 module_param(mapscan, bool, 0444);
 MODULE_PARM_DESC(mapscan,
-	"Probe BAR2 for writable RAM below the firmware load address, to find "
-	"somewhere a tracer's handler and ring buffer can live. Writes a "
+	"Probe BAR2 for writable RAM below the firmware load address. Writes a "
 	"pattern and restores the original word. Off by default.");
 
 static unsigned long poll_ms = 50;
@@ -109,12 +89,9 @@ module_param(poll_ms, ulong, 0444);
 MODULE_PARM_DESC(poll_ms, "how long to poll the result before giving up (ms)");
 
 struct dev_ctx {
-	struct pci_dev *pdev;
-	void __iomem *bar0;	/* core registers, reached via the backplane window */
+	struct efw_bp bp;	/* core registers, through the BAR0 window */
 	void __iomem *tcm;	/* dongle memory (BAR2), mapped linearly */
 	size_t tcm_len;
-	u32 cur_win;
-	bool win_valid;
 };
 
 /* Dongle memory lives behind BAR2, exactly as brcmfmac maps it (regs=BAR0,
@@ -137,42 +114,6 @@ static int tcm_read32(struct dev_ctx *d, u32 mem_off, u32 *val)
 	return 0;
 }
 
-static void __iomem *win_point(struct dev_ctx *d, u32 backplane)
-{
-	u32 rb;
-
-	pci_write_config_dword(d->pdev, PCI_BAR0_WIN, backplane);
-	pci_read_config_dword(d->pdev, PCI_BAR0_WIN, &rb);
-	if (rb != backplane)
-		return NULL;
-	d->cur_win = backplane;
-	d->win_valid = true;
-	return d->bar0;
-}
-
-/* Read/write a single backplane word, sliding the window as needed. */
-static int bp_read(struct dev_ctx *d, u32 addr, u32 *val)
-{
-	u32 want = addr & ~(WIN_CORE_SIZE - 1);
-
-	if (!d->win_valid || want != d->cur_win)
-		if (!win_point(d, want))
-			return -EIO;
-	*val = ioread32(d->bar0 + (addr & (WIN_CORE_SIZE - 1)));
-	return 0;
-}
-
-static int bp_write(struct dev_ctx *d, u32 addr, u32 val)
-{
-	u32 want = addr & ~(WIN_CORE_SIZE - 1);
-
-	if (!d->win_valid || want != d->cur_win)
-		if (!win_point(d, want))
-			return -EIO;
-	iowrite32(val, d->bar0 + (addr & (WIN_CORE_SIZE - 1)));
-	return 0;
-}
-
 /* --- EROM: the cores the bring-up touches ------------------------------ */
 struct chip_cores {
 	u32 ca7_wrap;
@@ -181,41 +122,6 @@ struct chip_cores {
 	u32 d11_base;		/* what a tracer watches */
 };
 
-struct erom_io { struct dev_ctx *d; u32 erom_bp; };
-
-static int erom_rd(void *ctx, u32 idx, u32 *out)
-{
-	struct erom_io *io = ctx;
-
-	return bp_read(io->d, io->erom_bp + (idx << 2), out);
-}
-
-/* As brcmf_chip_dmp_get_regaddr: the first MWRAP for a core with master
- * ports, else the first SWRAP. */
-static u32 core_wrap(const struct erom_core *c)
-{
-	u32 swrap = 0;
-	unsigned j;
-
-	for (j = 0; j < c->naddr; j++) {
-		if (c->kind[j] == 3)
-			return c->addr[j];
-		if (c->kind[j] == 2 && !swrap)
-			swrap = c->addr[j];
-	}
-	return swrap;
-}
-
-static u32 core_base(const struct erom_core *c)
-{
-	unsigned j;
-
-	for (j = 0; j < c->naddr; j++)
-		if (c->kind[j] == 0)
-			return c->addr[j];
-	return 0;
-}
-
 /* rambase is not taken from here: like brcmfmac, it is a per-chip constant
  * (brcmf_chip_tcm_rambase), see chip_rambase(). */
 static void cores_emit(void *ctx, const struct erom_core *c)
@@ -223,127 +129,23 @@ static void cores_emit(void *ctx, const struct erom_core *c)
 	struct chip_cores *f = ctx;
 
 	switch (c->id) {
-	case ARMCA7_COREID:
+	case EFW_ARMCA7_COREID:
 		if (!f->ca7_wrap)
-			f->ca7_wrap = core_wrap(c);
+			f->ca7_wrap = efw_core_wrap(c);
 		break;
-	case SYSMEM_COREID:
+	case EFW_SYSMEM_COREID:
 		if (!f->sysmem_wrap)
-			f->sysmem_wrap = core_wrap(c);
+			f->sysmem_wrap = efw_core_wrap(c);
 		break;
-	case PCIE2_COREID:
+	case EFW_PCIE2_COREID:
 		if (!f->pcie2_base)
-			f->pcie2_base = core_base(c);
+			f->pcie2_base = efw_core_base(c);
 		break;
-	case D11_COREID:
+	case EFW_D11_COREID:
 		if (!f->d11_base)
-			f->d11_base = core_base(c);
+			f->d11_base = efw_core_base(c);
 		break;
 	}
-}
-
-static int cores_locate(struct dev_ctx *d, struct chip_cores *out)
-{
-	struct erom_io io = { .d = d };
-	u32 erom_bp;
-	int n;
-
-	if (bp_read(d, CC_BACKPLANE_BASE + CC_EROMPTR, &erom_bp))
-		return -EIO;
-	erom_bp &= ~0xfffu;
-	if (!erom_bp)
-		return -ENODEV;
-	io.erom_bp = erom_bp;
-	memset(out, 0, sizeof(*out));
-	n = erom_walk(erom_rd, &io, cores_emit, out, 0);
-	if (n < 0)
-		return -EIO;
-	return 0;
-}
-
-/* --- Bring-up over the wrappers, following brcmfmac -------------------- *
- * A port of brcmf_chip_ai_iscoreup / ai_coredisable / ai_resetcore (brcmfmac
- * chip.c), over the backplane window instead of the driver's ops. The window reads/writes can be refused, so unlike the
- * driver these propagate -EIO; the register sequence is otherwise identical.
- * The IOCTL readbacks are kept because the driver keeps them: they post the
- * preceding write before the next access. */
-static int ai_coredisable(struct dev_ctx *d, u32 wrap, u32 prereset, u32 reset)
-{
-	u32 v;
-	int i;
-
-	if (bp_read(d, wrap + BCMA_RESET_CTL, &v))
-		return -EIO;
-	if (!(v & BCMA_RESET_CTL_RESET)) {
-		if (bp_write(d, wrap + BCMA_IOCTL,
-			     prereset | BCMA_IOCTL_FGC | BCMA_IOCTL_CLK))
-			return -EIO;
-		bp_read(d, wrap + BCMA_IOCTL, &v);
-		if (bp_write(d, wrap + BCMA_RESET_CTL, BCMA_RESET_CTL_RESET))
-			return -EIO;
-		usleep_range(10, 20);
-		for (i = 0; i < 300; i++) {	/* wait till reset reads back 1 */
-			if (bp_read(d, wrap + BCMA_RESET_CTL, &v))
-				return -EIO;
-			if (v & BCMA_RESET_CTL_RESET)
-				break;
-			udelay(1);
-		}
-	}
-	if (bp_write(d, wrap + BCMA_IOCTL, reset | BCMA_IOCTL_FGC | BCMA_IOCTL_CLK))
-		return -EIO;
-	bp_read(d, wrap + BCMA_IOCTL, &v);
-	return 0;
-}
-
-static int ai_resetcore(struct dev_ctx *d, u32 wrap,
-			u32 prereset, u32 reset, u32 postreset)
-{
-	u32 v;
-	int count, rc;
-
-	rc = ai_coredisable(d, wrap, prereset, reset);
-	if (rc)
-		return rc;
-
-	for (count = 0; count <= 50; count++) {
-		if (bp_read(d, wrap + BCMA_RESET_CTL, &v))
-			return -EIO;
-		if (!(v & BCMA_RESET_CTL_RESET))
-			break;
-		if (bp_write(d, wrap + BCMA_RESET_CTL, 0))
-			return -EIO;
-		usleep_range(40, 60);
-	}
-	if (bp_write(d, wrap + BCMA_IOCTL, postreset | BCMA_IOCTL_CLK))
-		return -EIO;
-	bp_read(d, wrap + BCMA_IOCTL, &v);
-	return 0;
-}
-
-/* passive: brcmf_chip_disable_arm(CA7) -- leave the core out of reset,
- * clocked and halted (CPUHALT held). This is the state brcmfmac downloads
- * firmware in. */
-static int ca7_set_passive(struct dev_ctx *d, u32 wrap)
-{
-	u32 ioctl;
-
-	if (bp_read(d, wrap + BCMA_IOCTL, &ioctl))
-		return -EIO;
-	ioctl &= ARMCR4_IOCTL_CPUHALT;		/* keep only the HALT bit */
-	return ai_resetcore(d, wrap, ioctl,
-			    ARMCR4_IOCTL_CPUHALT, ARMCR4_IOCTL_CPUHALT);
-}
-
-static int ai_corestate(struct dev_ctx *d, u32 wrap, u32 *ioctl, u32 *rst,
-			bool *up)
-{
-	if (bp_read(d, wrap + BCMA_IOCTL, ioctl) ||
-	    bp_read(d, wrap + BCMA_RESET_CTL, rst))
-		return -EIO;
-	*up = (*ioctl & (BCMA_IOCTL_FGC | BCMA_IOCTL_CLK)) == BCMA_IOCTL_CLK &&
-	      !(*rst & BCMA_RESET_CTL_RESET);
-	return 0;
 }
 
 /* What brcmfmac does between set_passive and the firmware download:
@@ -354,13 +156,13 @@ static int prepare_ram(struct dev_ctx *d, const struct chip_cores *c)
 	u32 ioctl, rst, cfg;
 	bool up;
 
-	if (ai_corestate(d, c->sysmem_wrap, &ioctl, &rst, &up))
+	if (efw_ai_corestate(&d->bp, c->sysmem_wrap, &ioctl, &rst, &up))
 		return -EIO;
 	pr_info(DRV ":   sysmem IOCTL %#x RESET_CTL %#x: %s\n",
 		ioctl, rst, up ? "up" : "down, resetting");
 	if (!up) {
-		if (ai_resetcore(d, c->sysmem_wrap, 0, 0, 0) ||
-		    ai_corestate(d, c->sysmem_wrap, &ioctl, &rst, &up))
+		if (efw_ai_resetcore(&d->bp, c->sysmem_wrap, 0, 0, 0) ||
+		    efw_ai_corestate(&d->bp, c->sysmem_wrap, &ioctl, &rst, &up))
 			return -EIO;
 		pr_info(DRV ":   sysmem IOCTL %#x RESET_CTL %#x: %s\n",
 			ioctl, rst, up ? "up" : "still down");
@@ -368,9 +170,9 @@ static int prepare_ram(struct dev_ctx *d, const struct chip_cores *c)
 			return -EIO;
 	}
 
-	if (bp_write(d, c->pcie2_base + PCIE2_CONFIGADDR, PCIE2_CFG_BAR1_WIN) ||
-	    bp_read(d, c->pcie2_base + PCIE2_CONFIGDATA, &cfg) ||
-	    bp_write(d, c->pcie2_base + PCIE2_CONFIGDATA, cfg))
+	if (efw_bp_write(&d->bp, c->pcie2_base + PCIE2_CONFIGADDR, PCIE2_CFG_BAR1_WIN) ||
+	    efw_bp_read(&d->bp, c->pcie2_base + PCIE2_CONFIGDATA, &cfg) ||
+	    efw_bp_write(&d->bp, c->pcie2_base + PCIE2_CONFIGDATA, cfg))
 		return -EIO;
 	pr_info(DRV ":   pcie2 cfg %#x = %#x, rewritten\n", PCIE2_CFG_BAR1_WIN, cfg);
 	return 0;
@@ -398,7 +200,7 @@ static int ca7_set_active(struct dev_ctx *d, u32 wrap, u32 rstvec)
 {
 	if (tcm_write32(d, 0, rstvec))
 		return -EIO;
-	return ai_resetcore(d, wrap, ARMCR4_IOCTL_CPUHALT, 0, 0);
+	return efw_ai_resetcore(&d->bp, wrap, EFW_ARM_IOCTL_CPUHALT, 0, 0);
 }
 
 static int load_blob(struct dev_ctx *d, u32 rambase)
@@ -416,7 +218,7 @@ static int load_blob(struct dev_ctx *d, u32 rambase)
 	 * view of the backplane is the host's, and watchpoint addresses can
 	 * be computed here from the EROM. */
 	if (tcm_write32(d, rambase + PROBE_RESULT_OFF + PROBE_R_BP_ADDR,
-			CC_BACKPLANE_BASE))
+			EFW_CC_BASE))
 		return -EIO;
 	return tcm_write32(d, rambase + PROBE_RESULT_OFF + PROBE_R_STATUS, 0);
 }
@@ -480,7 +282,7 @@ static void report_wp_test(struct dev_ctx *d, u32 res, u32 chipid)
 
 	tcm_read32(d, res + PROBE_R_BP_VAL, &v);
 	pr_info(DRV ":   core reads [%#010x] = %#010x: %s\n",
-		CC_BACKPLANE_BASE, v, (v & 0xffff) == chipid ?
+		EFW_CC_BASE, v, (v & 0xffff) == chipid ?
 		"chip-id matches, the A7 shares the host's backplane map" :
 		"NOT the chip-id -- the A7 sees the backplane differently");
 	tcm_read32(d, res + PROBE_R_WFAR, &v);
@@ -569,7 +371,7 @@ static int run_probe(struct dev_ctx *d, u32 rambase, const struct chip_cores *c,
 	u32 st = 0, v;
 	int rc;
 
-	rc = ca7_set_passive(d, wrap);
+	rc = efw_ca7_set_passive(&d->bp, wrap);
 	if (rc) { pr_err(DRV ": halt (passive) failed\n"); return rc; }
 
 	rc = prepare_ram(d, c);
@@ -594,7 +396,7 @@ static int run_probe(struct dev_ctx *d, u32 rambase, const struct chip_cores *c,
 	/* Same shape as the stock firmware's first word: a Thumb B.W executed
 	 * at address 0, landing on the probe's vector table at rambase. */
 	rc = ca7_set_active(d, wrap, thumb_bw(0, rambase));
-	if (rc) { pr_err(DRV ": release (run) failed\n"); return rc; }
+	if (rc) { pr_err(DRV ": release (run) failed\n"); goto park; }
 
 	deadline = jiffies + msecs_to_jiffies(poll_ms);
 	do {
@@ -645,7 +447,7 @@ static int run_probe(struct dev_ctx *d, u32 rambase, const struct chip_cores *c,
 	}
 
 park:
-	ca7_set_passive(d, wrap);		/* leave the core halted */
+	efw_ca7_set_passive(&d->bp, wrap);		/* leave the core halted */
 	return rc;
 }
 
@@ -696,16 +498,6 @@ static void scan_ram(struct dev_ctx *d, u32 rambase)
 	}
 }
 
-static struct pci_dev *next_bcm(struct pci_dev *from)
-{
-	struct pci_dev *p = from;
-
-	while ((p = pci_get_device(BCM_VENDOR, PCI_ANY_ID, p)) != NULL)
-		if ((p->class >> 16) == PCI_BASE_CLASS_NETWORK)
-			return p;
-	return NULL;
-}
-
 static int __init efw_dbgcap_init(void)
 {
 	struct pci_dev *pdev = NULL;
@@ -713,8 +505,8 @@ static int __init efw_dbgcap_init(void)
 
 	pr_info(DRV ": CA7 debug-capability probe loader\n");
 
-	while ((pdev = next_bcm(pdev)) != NULL) {
-		struct dev_ctx d = { .pdev = pdev };
+	while ((pdev = efw_next_bcm(pdev)) != NULL) {
+		struct dev_ctx d = { .bp.pdev = pdev };
 		struct chip_cores c;
 		u32 chipid = 0, base;
 
@@ -727,18 +519,18 @@ static int __init efw_dbgcap_init(void)
 			       "the A7.\n");
 			continue;
 		}
-		if (pci_resource_len(pdev, 0) < WIN_CORE_SIZE ||
-		    pci_resource_len(pdev, 2) < WIN_CORE_SIZE)
+		if (pci_resource_len(pdev, 0) < EFW_WIN_SIZE ||
+		    pci_resource_len(pdev, 2) < EFW_WIN_SIZE)
 			continue;
-		d.bar0 = ioremap(pci_resource_start(pdev, 0),
-				 pci_resource_len(pdev, 0));
+		d.bp.bar0 = ioremap(pci_resource_start(pdev, 0),
+				    pci_resource_len(pdev, 0));
 		d.tcm_len = pci_resource_len(pdev, 2);
 		d.tcm = ioremap(pci_resource_start(pdev, 2), d.tcm_len);
-		if (!d.bar0 || !d.tcm)
+		if (!d.bp.bar0 || !d.tcm)
 			goto unmap;
 
 		/* ChipCommon offset 0: chip-id in bits [15:0]. */
-		if (bp_read(&d, CC_BACKPLANE_BASE, &chipid)) {
+		if (efw_bp_read(&d.bp, EFW_CC_BASE, &chipid)) {
 			pr_err(DRV ":   ChipCommon not readable\n");
 			goto unmap;
 		}
@@ -763,7 +555,8 @@ static int __init efw_dbgcap_init(void)
 			goto unmap;
 		}
 
-		if (cores_locate(&d, &c)) {
+		memset(&c, 0, sizeof(c));
+		if (efw_erom_scan(&d.bp, cores_emit, &c)) {
 			pr_warn(DRV ":   EROM walk failed\n");
 			goto unmap;
 		}
@@ -786,8 +579,8 @@ static int __init efw_dbgcap_init(void)
 unmap:
 		if (d.tcm)
 			iounmap(d.tcm);
-		if (d.bar0)
-			iounmap(d.bar0);
+		if (d.bp.bar0)
+			iounmap(d.bp.bar0);
 	}
 
 	if (!handled)

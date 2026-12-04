@@ -11,7 +11,8 @@ from the host, which is the path to halting-debug watchpoints.
 
 ## What it does
 
-1. Finds `armca7` and `axi2apb` in the EROM, and lists every slave and bridge
+1. Finds `armca7`, `d11` and `axi2apb` in the EROM, prints the d11 register
+   base (what `efw-monitor-dbg` watches), and lists every slave and bridge
    region the EROM gives the bridge, with its size.
 2. Checks that both cores are out of reset and clocked. If one is not, it
    stops (see below).
@@ -75,6 +76,7 @@ wifi up
 Expected shape (addresses illustrative):
 
 ```
+efw_dbgapb:   d11 0x18001000
 efw_dbgapb:   axi2apb slave 0x18200000 size 0x...
 efw_dbgapb:   armca7 IOCTL 0x21 RESET_CTL 0x0: up
 efw_dbgapb:   axi2apb IOCTL 0x1 RESET_CTL 0x0: up
@@ -92,8 +94,9 @@ The DBGDIDR read over APB should match the one `efw-dbgcap` reads with CP14.
 
 ## Build
 
-With the OpenWrt 25.12.6 SDK for bcm53xx/generic, drop this directory in as
-`package/kernel/efw-dbgapb`, then:
+With the OpenWrt 25.12.6 SDK for bcm53xx/generic, drop this directory and
+`../efw-common` in as `package/kernel/efw-dbgapb` and
+`package/kernel/efw-common`, then:
 
 ```sh
 make defconfig

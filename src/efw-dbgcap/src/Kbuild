@@ -1,2 +1,2 @@
 obj-m += efw_dbgcap.o
-efw_dbgcap-objs := efw_dbgcap_main.o erom_walk.o
+efw_dbgcap-objs := efw_dbgcap_main.o erom_walk.o efw_bp.o
