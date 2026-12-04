@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
  * efw_monitor_dbg: an MMIO tracer that runs on the Broadcom Cortex-A7, inside the
- * stock firmware, and records every access the ARM makes to a watched region
- * (the d11 register window).
+ * stock firmware, and records every access the ARM makes to the watched
+ * regions (the d11 register window, and up to three more).
  *
  * tools/patch_fw.py appends it to the firmware image, reserves the ring past
  * it by moving the start of the firmware's heap, points the reset word at
@@ -12,22 +12,24 @@
  * A watchpointed access does not complete and resuming re-triggers it, so
  * each access is stepped over with a breakpoint on the next instruction:
  *
- *   Data Abort      note PC, DFAR, instruction and Rt; disarm the watchpoint;
- *                   arm breakpoint 0 on the next instruction; return to the
- *                   access with IRQ and FIQ masked, so it runs for real and
- *                   nothing else runs before the breakpoint
- *   Prefetch Abort  R[Rt] now holds the value stored or loaded: append the
- *                   record, disarm the breakpoint, restore the IRQ/FIQ masks,
- *                   re-arm the watchpoint, resume
+ *   Data Abort      note PC, DFAR, instruction, Rt and Rt2; disarm the
+ *                   watchpoints; arm breakpoint 0 on the next instruction;
+ *                   return to the access with IRQ and FIQ masked, so it runs
+ *                   for real and nothing else runs before the breakpoint
+ *   Prefetch Abort  R[Rt] and R[Rt2] now hold the values stored or loaded:
+ *                   append the record, disarm the breakpoint, restore the
+ *                   IRQ/FIQ masks, re-arm the watchpoints, resume
  *
  * Breakpoint debug events are generated whether or not the instruction passes
  * its condition code, so the step completes inside IT blocks too. The one
  * access it cannot step is a load that writes PC.
  *
- * Record, 4 words:  +0 PC, bit 0 set for Thumb   +4 address (DFAR)
+ * Record, 5 words:  +0 PC, bit 0 set for Thumb   +4 address (DFAR)
  *                   +8 R[Rt] after the access    +12 the instruction (both
- *                   halfwords for Thumb-2). The host decodes size, direction
- *                   and the real Rt from the instruction.
+ *                   halfwords for Thumb-2)       +16 R[Rt2] after the access
+ * Rt2 is where LDRD/STRD keep it (hw2[11:8] for Thumb-2, Rt + 1 for ARM),
+ * whatever the instruction; Thumb-16 and registers past r12 record 0. The host
+ * decodes size, direction and the real Rt and Rt2 from the instruction.
  *
  * The ring never overwrites: when head - tail reaches the capacity the record
  * is counted in dropped instead. The host advances tail.
@@ -37,19 +39,19 @@
 	.thumb
 
 	.equ P_MAGIC,		0
-	.equ P_WVR,		4
-	.equ P_WCR,		8
-	.equ P_RING,		12
-	.equ P_RING_MASK,	16
-	.equ P_ORIG_DABT,	20
-	.equ P_ORIG_PABT,	24
-	.equ P_FW_ENTRY,	28
-	.equ S_PC,		32
-	.equ S_ADDR,		36
-	.equ S_INSN,		40
-	.equ S_RT,		44
-	.equ S_BP,		48
-	.equ S_IF,		52
+	.equ P_RING,		4
+	.equ P_RING_MASK,	8
+	.equ P_ORIG_DABT,	12
+	.equ P_ORIG_PABT,	16
+	.equ P_FW_ENTRY,	20
+	.equ P_WATCH,		24	/* 4 x { DBGWVRn, DBGWCRn }, as the .irp below */
+	.equ S_PC,		56
+	.equ S_ADDR,		60
+	.equ S_INSN,		64
+	.equ S_RT,		68
+	.equ S_RT2,		72
+	.equ S_BP,		76
+	.equ S_IF,		80
 
 	.equ R_MAGIC,		0
 	.equ R_HEAD,		4
@@ -64,20 +66,21 @@
 	.section .start, "ax"
 	.global _start
 _start:
-	.global params, p_wvr, p_wcr, p_ring, p_ring_mask
-	.global p_orig_dabt, p_orig_pabt, p_fw_entry
+	.global params, p_ring, p_ring_mask
+	.global p_orig_dabt, p_orig_pabt, p_fw_entry, p_watch, p_watch_end
 params:		.word 0x4d574645	/* 'EFWM'; the patcher fills the rest */
-p_wvr:		.word 0			/* DBGWVR0 */
-p_wcr:		.word 0			/* DBGWCR0 */
 p_ring:		.word 0			/* ring header, absolute */
 p_ring_mask:	.word 0			/* records - 1 */
 p_orig_dabt:	.word 0			/* firmware's handlers and entry, Thumb bit set */
 p_orig_pabt:	.word 0
 p_fw_entry:	.word 0
+p_watch:	.space 4 * 8		/* DBGWVRn, DBGWCRn; DBGWCRn 0 leaves it unused */
+p_watch_end:
 		.word 0			/* S_PC   access in flight */
 		.word 0			/* S_ADDR */
 		.word 0			/* S_INSN */
 		.word 0			/* S_RT */
+		.word 0			/* S_RT2 */
 		.word 0			/* S_BP   address the breakpoint is armed on, 0 if none */
 		.word 0			/* S_IF   SPSR I/F bits of the interrupted code */
 
@@ -102,10 +105,12 @@ tramp:
 	isb
 	str	r0, [r7, #S_BP]
 	mcr	p14, 0, r0, c0, c0, 5	/* DBGBCR0 off */
-	ldr	r0, [r7, #P_WVR]
-	mcr	p14, 0, r0, c0, c0, 6	/* DBGWVR0 */
-	ldr	r0, [r7, #P_WCR]
-	mcr	p14, 0, r0, c0, c0, 7	/* DBGWCR0 */
+	.irp	i, 0, 1, 2, 3		/* the A7 has four watchpoints */
+	ldr	r0, [r7, #P_WATCH + 8 * \i]
+	mcr	p14, 0, r0, c0, c\i, 6	/* DBGWVRn */
+	ldr	r0, [r7, #P_WATCH + 8 * \i + 4]
+	mcr	p14, 0, r0, c0, c\i, 7	/* DBGWCRn */
+	.endr
 	mrc	p14, 0, r0, c0, c2, 2	/* DBGDSCRext */
 	orr	r0, r0, #0x8000		/* MDBGen: monitor-mode debug */
 	mcr	p14, 0, r0, c0, c2, 2
@@ -167,12 +172,14 @@ dabt:
 .Ldabt_rt_hi:
 	ubfx	r0, r2, #8, #3		/* ... or [10:8] for SP- and PC-relative */
 .Ldabt_t16:
+	mov	r8, #15			/* no Rt2 */
 	add	r5, r1, #2
 	b	.Ldabt_thumb
 .Ldabt_t32:
 	ldrh	r3, [r1, #2]
 	orr	r2, r2, r3, lsl #16
 	lsrs	r0, r3, #12		/* Thumb-32: Rt = hw2[15:12] */
+	ubfx	r8, r3, #8, #4		/* Rt2 = hw2[11:8] */
 	add	r5, r1, #4
 .Ldabt_thumb:
 	orr	r1, r1, #1
@@ -184,16 +191,20 @@ dabt:
 .Ldabt_arm:
 	ldr	r2, [r1]
 	ubfx	r0, r2, #12, #4		/* ARM: Rt = [15:12] */
+	add	r8, r0, #1		/* Rt2 = Rt + 1 */
 	add	r5, r1, #4
 	movw	r6, #0x1e7		/* BAS=0b1111 */
 .Ldabt_step:
 	str	r1, [r7, #S_PC]
 	str	r2, [r7, #S_INSN]
 	str	r0, [r7, #S_RT]
+	str	r8, [r7, #S_RT2]
 	str	r5, [r7, #S_BP]
 
 	movs	r0, #0
-	mcr	p14, 0, r0, c0, c0, 7	/* watchpoint off, so the retry runs */
+	.irp	i, 0, 1, 2, 3
+	mcr	p14, 0, r0, c0, c\i, 7	/* watchpoints off, so the retry runs */
+	.endr
 	bic	r0, r5, #3
 	mcr	p14, 0, r0, c0, c0, 4	/* DBGBVR0: the next instruction */
 	mcr	p14, 0, r6, c0, c0, 5	/* DBGBCR0 */
@@ -239,6 +250,11 @@ pabt:
 	ite	ls
 	ldrls	r4, [sp, r3, lsl #2]	/* value: R[Rt], as the access left it */
 	movhi	r4, #0			/* Rt is sp/lr/pc: not recorded */
+	ldr	r3, [r7, #S_RT2]
+	cmp	r3, #12
+	ite	ls
+	ldrls	r8, [sp, r3, lsl #2]
+	movhi	r8, #0
 
 	ldr	r6, [r7, #P_RING]
 	ldr	r1, [r6, #R_HEAD]
@@ -248,12 +264,13 @@ pabt:
 	cmp	r2, r3
 	bgt	.Lpabt_full		/* head - tail > records - 1 */
 	and	r2, r1, r3
-	add	r2, r6, r2, lsl #4
+	add	r2, r2, r2, lsl #2	/* 20-byte records */
+	add	r2, r6, r2, lsl #2
 	add	r2, r2, #R_RECORDS
 	ldr	r0, [r7, #S_PC]
 	ldr	r3, [r7, #S_ADDR]
 	ldr	r5, [r7, #S_INSN]
-	stm	r2, {r0, r3, r4, r5}
+	stm	r2, {r0, r3, r4, r5, r8}
 	dsb
 	adds	r1, r1, #1
 	str	r1, [r6, #R_HEAD]
@@ -274,10 +291,10 @@ pabt:
 	orr	r1, r1, r0
 	msr	spsr_fsxc, r1
 
-	ldr	r0, [r7, #P_WVR]
-	mcr	p14, 0, r0, c0, c0, 6
-	ldr	r0, [r7, #P_WCR]
-	mcr	p14, 0, r0, c0, c0, 7	/* watchpoint back on */
+	.irp	i, 0, 1, 2, 3
+	ldr	r0, [r7, #P_WATCH + 8 * \i + 4]
+	mcr	p14, 0, r0, c0, c\i, 7	/* watchpoints back on, DBGWVRn untouched */
+	.endr
 	isb
 	pop	{r0-r12}
 	subs	pc, lr, #4		/* run the instruction we broke on */

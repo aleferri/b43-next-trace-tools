@@ -3,17 +3,17 @@
  * efw_monitor_dbg - drain the MMIO trace the patched firmware writes.
  *
  * tools/patch_fw.py adds tracer/tracer.S to the firmware image. On the chip,
- * the tracer appends one record per ARM access to the d11 register window to
- * a ring in dongle RAM; this module drains it through BAR2 and serves it as
- * text on debugfs. The ring never overwrites: when it is full the tracer
- * counts the record as dropped, so without a reader it keeps the first
- * records of init, and a reader that keeps up loses nothing.
+ * the tracer appends one record per ARM access to the watched windows (d11's
+ * and any other) to a ring in dongle RAM; this module drains it through BAR2
+ * and serves it as text on debugfs. The ring never overwrites: when it is full
+ * the tracer counts the record as dropped, so without a reader it keeps the
+ * first records of init, and a reader that keeps up loses nothing.
  *
  * BAR2 is touched only with the device lock held and brcmfmac bound: probe
  * and remove, which reset the chip and can leave SYS_MEM down, hold that lock.
  *
- *   insmod efw_monitor_dbg ring=0x311dc0 d11=0x18001000   (patch_fw.py prints it)
- *   cat /sys/kernel/debug/efw_monitor_dbg/trace > init.txt &
+ *   insmod efw_monitor_dbg ring=0x311e40 d11=0x18001000   (patch_fw.py prints it)
+ *   cat /sys/kernel/debug/efw_monitor_dbg/trace | nc PC_IP 5000 &
  *   modprobe brcmfmac
  *
  * A read blocks until there are records (O_NONBLOCK: -EAGAIN), so the cat can
@@ -47,7 +47,7 @@
 #define R_DSCR		0x18
 #define R_AUTH		0x1c
 #define R_RECORDS	0x20
-#define REC_WORDS	4
+#define REC_WORDS	5
 #define REC_BYTES	(REC_WORDS * 4)
 #define MAX_RECORDS	(1u << 20)
 
@@ -123,6 +123,7 @@ struct access {
 	char dir;	/* 'R', 'W', '?' */
 	char size;	/* '1' '2' '4' '8', '*' several registers, '?' */
 	int rt;		/* -1: the value is not one register's */
+	int rt2;	/* the high word's register for '8' */
 };
 
 static void decode_t16(u16 hw, struct access *a)
@@ -183,6 +184,7 @@ static void decode_t32(u16 hw1, u16 hw2, struct access *a)
 		a->size = '4';
 	} else if ((hw1 & 0xfe40) == 0xe840 && (hw1 & 0x120)) {	/* LDRD / STRD */
 		a->size = '8';
+		a->rt2 = (hw2 >> 8) & 15;
 	} else if ((hw1 & 0xfe40) == 0xe800 &&
 		   (((hw1 >> 7) & 3) == 1 || ((hw1 >> 7) & 3) == 2)) {	/* LDM / STM */
 		a->size = '*';
@@ -211,6 +213,7 @@ static void decode_arm(u32 w, struct access *a)
 		else {
 			a->size = '8';
 			a->dir = sh == 2 ? 'R' : 'W';	/* LDRD / STRD */
+			a->rt2 = a->rt + 1;
 		}
 	} else if ((w & 0x0e000000) == 0x08000000) {
 		a->size = '*';
@@ -226,8 +229,9 @@ static int format_rec(char *buf, u32 seq, const __le32 *raw)
 {
 	u32 pc = le32_to_cpu(raw[0]), addr = le32_to_cpu(raw[1]);
 	u32 val = le32_to_cpu(raw[2]), insn = le32_to_cpu(raw[3]);
-	struct access a = { '?', '?', -1 };
-	char where[16], vbuf[12], rbuf[6], ibuf[12];
+	u32 val2 = le32_to_cpu(raw[4]);
+	struct access a = { '?', '?', -1, -1 };
+	char where[16], vbuf[20], rbuf[8], ibuf[12];
 	bool thumb = pc & 1, t32 = thumb && (insn & 0xffff) >= 0xe800;
 
 	if (!thumb)
@@ -245,6 +249,12 @@ static int format_rec(char *buf, u32 seq, const __le32 *raw)
 	if (a.rt < 0 || a.rt > 12 || a.size == '?') {
 		strscpy(vbuf, "--------", sizeof(vbuf));
 		strscpy(rbuf, "-", sizeof(rbuf));
+	} else if (a.size == '8') {
+		if (a.rt2 <= 12)
+			snprintf(vbuf, sizeof(vbuf), "%08x,%08x", val, val2);
+		else
+			snprintf(vbuf, sizeof(vbuf), "%08x,--------", val);
+		snprintf(rbuf, sizeof(rbuf), "r%d,r%d", a.rt, a.rt2);
 	} else {
 		if (a.size == '1')
 			val &= 0xff;

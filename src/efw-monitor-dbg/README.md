@@ -1,18 +1,18 @@
 # efw-monitor-dbg — trace the embedded firmware with monitor-mode debug
 
-Records every access the chip's ARM makes to the d11 register window, using
-the Cortex-A7's monitor-mode debug. "Monitor" here is ARM's monitor debug
-mode, not 802.11 monitor mode.
+Records every access the chip's ARM makes to the d11 register window, and to
+up to three more windows, using the Cortex-A7's monitor-mode debug. "Monitor"
+here is ARM's monitor debug mode, not 802.11 monitor mode.
 
-The firmware is patched in place, in `/lib/firmware`. Nothing is reflashed:
-brcmfmac reloads that file into dongle RAM on every `modprobe`, so reverting
-is restoring the file.
+The firmware is patched as a file; nothing is reflashed. brcmfmac loads the
+file into dongle RAM on every `modprobe`, and it can be told to take it from
+`/tmp`, so the flash is never written and a reboot reverts.
 
 Three pieces:
 
 - `tracer/tracer.S` — a Thumb-2 blob that runs **on the A7**, inside the stock
-  firmware. It arms a CP14 watchpoint on the d11 register window and appends
-  a record per access to a ring in dongle RAM.
+  firmware. It arms a CP14 watchpoint on each window and appends a record per
+  access to a ring in dongle RAM.
 - `tools/patch_fw.py` — appends the blob, reserves the ring by moving the
   start of the firmware's heap, and re-aims the reset word and the two abort
   vectors. Needs no ARM toolchain.
@@ -22,7 +22,7 @@ Three pieces:
 ## How an access is traced
 
 The host cannot drive this core's debug unit — `efw-dbgapb` found no CoreSight
-behind the axi2apb bridge — so the watchpoint runs in **monitor mode** and the
+behind the axi2apb bridge — so the watchpoints run in **monitor mode** and the
 Data Abort is serviced on the core.
 
 A watchpointed access does not complete (measured by `efw-dbgcap`): the
@@ -31,14 +31,14 @@ The handler steps over the access:
 
 | | |
 |---|---|
-| Data Abort | note PC, DFAR, the instruction and Rt; disarm the watchpoint; set breakpoint 0 on the next instruction; return to the access with IRQ and FIQ masked, so it runs for real and nothing else runs before the breakpoint |
-| Prefetch Abort | if it is our breakpoint, `R[Rt]` now holds the value stored or loaded: append the record, disarm the breakpoint, restore the interrupted code's IRQ/FIQ masks, re-arm the watchpoint, resume. Any other Prefetch Abort (a `BKPT`, a real fault) goes to the firmware's handler |
+| Data Abort | note PC, DFAR, the instruction, Rt and Rt2; disarm the watchpoints; set breakpoint 0 on the next instruction; return to the access with IRQ and FIQ masked, so it runs for real and nothing else runs before the breakpoint |
+| Prefetch Abort | if it is our breakpoint, `R[Rt]` and `R[Rt2]` now hold the values stored or loaded: append the record, disarm the breakpoint, restore the interrupted code's IRQ/FIQ masks, re-arm the watchpoints, resume. Any other Prefetch Abort (a `BKPT`, a real fault) goes to the firmware's handler |
 
 Two exceptions per access, and the only decoding on the core is where `Rt`
-is. Breakpoint debug events are generated whether or not the instruction
-passes its condition code, so the step completes inside IT blocks too; ARM
-and Thumb code are both handled. The one access it cannot step is a load that
-writes PC, which never targets d11 registers.
+and `Rt2` are. Breakpoint debug events are generated whether or not the
+instruction passes its condition code, so the step completes inside IT blocks
+too; ARM and Thumb code are both handled. The one access it cannot step is a
+load that writes PC, which never targets device registers.
 
 `DFAR` carries the address — measured valid on this A7 r0p5, despite ARMv7
 leaving it UNKNOWN in general.
@@ -53,8 +53,8 @@ literal (image +0xe6f34); the patcher raises it to the end of the ring.
 ```
 0x311984  X, old heap start; the image's post-link trailer, left as is
 0x311b00  tracer blob
-0x311dc0  ring header, then 8192 records (128 KiB)
-0x331de0  new heap start, about 1 MiB of heap left below the top of RAM
+0x311e40  ring header, then 8192 records of 20 bytes (160 KiB)
+0x339e60  new heap start, about 1 MiB of heap left below the top of RAM
 ```
 
 The heap literal is per image. `patch_fw.py` knows images by their FWID and
@@ -64,34 +64,79 @@ with the file offset of the word loaded into `r0` before the call to
 
 ## Use
 
-The d11 register base, if not the usual 0x18001000, is printed by
-`efw-dbgapb` (read-only) as `d11 0x...`.
+The steps are for OpenWrt; elsewhere only where the files go changes.
 
-Patch the firmware, keeping the original:
+### Patch, on the PC
+
+`patch_fw.py` needs Python 3, which OpenWrt usually does not have. With
+OpenSSH 9 or later, `scp -O`: OpenWrt has no SFTP server by default.
 
 ```sh
-cp /lib/firmware/brcm/brcmfmac4366c-pcie.bin ./orig.bin
+scp -O root@ROUTER:/lib/firmware/brcm/brcmfmac4366c-pcie.bin orig.bin
 tools/patch_fw.py orig.bin traced.bin --d11 0x18001000
-cp traced.bin /lib/firmware/brcm/brcmfmac4366c-pcie.bin
+scp -O traced.bin root@ROUTER:/tmp/
 ```
 
-It prints the `insmod` line. Then:
+It prints the `insmod` line. The d11 register base, if not the usual
+0x18001000, is printed by `efw-dbgapb` (read-only) as `d11 0x...`; it also
+lists the other cores' regions.
+
+`--watch BASE[:BITS]` adds a window of 2^BITS bytes (default 12, 4 KiB),
+aligned to its size; repeat it for up to three windows besides d11's, e.g.
+`--watch 0x18000000` for chipcommon. An access to any window costs the same
+two exceptions as one to d11.
+
+### Serve it from /tmp
+
+The kernel looks for firmware in `firmware_class`'s custom path before
+`/lib/firmware`:
 
 ```sh
-insmod efw_monitor_dbg ring=0x311dc0 d11=0x18001000
-cat /sys/kernel/debug/efw_monitor_dbg/trace > init.txt &
+mkdir -p /tmp/fw/brcm
+cp /tmp/traced.bin /tmp/fw/brcm/brcmfmac4366c-pcie.bin
+echo -n /tmp/fw > /sys/module/firmware_class/parameters/path
+```
+
+Use the name the image has in `/lib/firmware/brcm`. brcmfmac asks for a
+board-specific `brcmfmac4366c-pcie.<board>.bin` before the plain name, so a
+board-specific file in `/lib/firmware` wins over a plain one in `/tmp`.
+
+### Capture
+
+The trace goes to the PC over a wired link: traffic through the traced radio
+would add its own accesses to the trace, and reloading brcmfmac drops it.
+
+On the PC (`nc -l 5000` with some netcats):
+
+```sh
+nc -l -p 5000 > init.txt
+```
+
+On the router, where brcmfmac is already loaded since boot:
+
+```sh
+wifi down
+rmmod brcmfmac_bca      # if lsmod lists it: it holds brcmfmac
+rmmod brcmfmac
+insmod efw_monitor_dbg ring=0x311e40 d11=0x18001000
+cat /sys/kernel/debug/efw_monitor_dbg/trace | nc PC_IP 5000 &
 modprobe brcmfmac
 wifi up
 cat /sys/kernel/debug/efw_monitor_dbg/status
 ```
 
 A read blocks until there are records, so the `cat` can start before
-brcmfmac. With several Broadcom radios, pick one with `pci=0000:01:00.0`.
-To revert: copy `orig.bin` back and reload the driver.
+brcmfmac; it never ends by itself, kill it when done. With several Broadcom
+radios, pick one with `pci=0000:01:00.0`.
+
+To revert, `rm -r /tmp/fw` and reload brcmfmac, or reboot: the image in
+`/lib/firmware` was never touched.
 
 The ring never overwrites. When it is full the tracer counts the record as
 dropped and the trace says `# dropped N records`; with no reader at all it
 keeps the first 8192 accesses of init. `--records` makes it larger.
+
+### The trace
 
 One line per access, for example:
 
@@ -99,11 +144,15 @@ One line per access, for example:
 seq      pc       s addr     op value    rt  insn
 00000000 00205e40 T d11+120  W4 00000004 r1  6039
 00000001 00205e52 T d11+3fe  R2 0000c0de r0  f8b5 03fe
+00000002 00205e58 T d11+128  W8 11111111,22222222 r2,r3 e9c1 2302
+00000003 00205e60 T 18000004 R4 15034366 r3  6863
 ```
 
 `s` is T (Thumb) or A (ARM). `op` is the direction and the access size in
 bytes, decoded from the instruction (`*` for several registers, whose values
-are not recorded). The value is masked to the access size.
+are not recorded). The value is masked to the access size; for LDRD/STRD it
+is the word at `addr`, then the one at `addr+4`, as `rt` lists them.
+Addresses in the d11 window print as `d11+offset`, the others as they are.
 
 `status` also shows whether `MDBGen` stuck and whether invasive debug is
 allowed (`DBGAUTHSTATUS`). If `stepping` stays on the same PC, the tracer is
@@ -129,9 +178,10 @@ twice.
 
 Drop this directory and `../efw-common` into an OpenWrt 25.12.6 SDK for
 bcm53xx/generic as `package/kernel/efw-monitor-dbg` and
-`package/kernel/efw-common`, then `make package/efw-monitor-dbg/compile V=s`.
+`package/kernel/efw-common`, then `make package/efw-monitor-dbg/compile V=s`,
+and install the resulting `kmod-efw-monitor-dbg` package on the router.
 `tracer/tracer.bin` and `tracer/tracer.offsets` are pre-built and committed,
 so patching needs no ARM toolchain. If you change `tracer.S`, rebuild both
 with `tracer/build.sh` (`CROSS=` to point at another binutils); `patch_fw.py`
-takes the entry points and the parameter block's layout from the offsets
-file.
+takes the entry points, the parameter block's layout and the number of
+watchpoints from the offsets file.
