@@ -26,7 +26,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 RAMBASE = 0x200000
 MAGIC = 0x4D574645
 RING_HDR = 32
-REC = 16
+REC = 20
 
 # FWID: (file offset of the heap-base literal, its value)
 KNOWN = {
@@ -40,8 +40,8 @@ def read_offsets(path):
     except OSError:
         sys.exit("cannot read %s: rebuild the blob with tracer/build.sh" % path)
     off = dict(l.split("=", 1) for l in text.split() if "=" in l)
-    need = ("tramp", "dabt", "pabt", "p_wvr", "p_wcr", "p_ring", "p_ring_mask",
-            "p_orig_dabt", "p_orig_pabt", "p_fw_entry")
+    need = ("tramp", "dabt", "pabt", "p_watch", "p_watch_end", "p_ring",
+            "p_ring_mask", "p_orig_dabt", "p_orig_pabt", "p_fw_entry")
     try:
         return {k: int(off[k], 0) for k in need}
     except KeyError as e:
@@ -73,6 +73,12 @@ def bw_decode(word, at):
     if s:
         off -= 1 << 25
     return at + 4 + off
+
+
+def window(s):
+    """BASE[:BITS] for --watch, BITS defaulting to 12."""
+    base, _, bits = s.partition(":")
+    return int(base, 0), int(bits, 0) if bits else 12
 
 
 def word(buf, off):
@@ -113,6 +119,11 @@ def main():
                     help="d11 core register base from the EROM (default 0x18001000)")
     ap.add_argument("--mask-bits", type=int, default=12,
                     help="watch 2^N bytes from --d11 (default 12, a 4 KiB window)")
+    ap.add_argument("--watch", type=window, action="append", default=[],
+                    metavar="BASE[:BITS]",
+                    help="watch 2^BITS more bytes from BASE (default BITS 12); "
+                         "repeat for each window, as many as the tracer has "
+                         "watchpoints besides d11's")
     ap.add_argument("--records", type=int, default=8192,
                     help="ring capacity in records, a power of two (default 8192)")
     ap.add_argument("--rambase", type=lambda x: int(x, 0), default=RAMBASE)
@@ -123,12 +134,17 @@ def main():
 
     if a.records < 16 or a.records & (a.records - 1):
         sys.exit("--records must be a power of two, at least 16")
-    if not 3 <= a.mask_bits <= 31:
-        sys.exit("--mask-bits must be 3..31")
-    if a.d11 & ((1 << a.mask_bits) - 1):
-        sys.exit("--d11 must be aligned to the watched size")
+    watches = [(a.d11, a.mask_bits)] + a.watch
+    for wbase, bits in watches:
+        if not 3 <= bits <= 31:
+            sys.exit("window %#x: size bits must be 3..31" % wbase)
+        if wbase & ((1 << bits) - 1):
+            sys.exit("window %#x is not aligned to its size 2^%d" % (wbase, bits))
 
     off = read_offsets(a.offsets or os.path.splitext(a.blob)[0] + ".offsets")
+    slots = (off["p_watch_end"] - off["p_watch"]) // 8
+    if len(watches) > slots:
+        sys.exit("%d windows, but the tracer has %d watchpoints" % (len(watches), slots))
     fw = bytearray(open(a.infile, "rb").read())
     blob = bytearray(open(a.blob, "rb").read())
     if word(blob, 0) != MAGIC:
@@ -159,10 +175,11 @@ def main():
     def put(sym, val):
         struct.pack_into("<I", blob, off[sym], val)
 
-    put("p_wvr", a.d11)
-    # DBGWCR0: E, PAC=0b11 (any mode), LSC=0b11 (load or store), BAS=0xff,
-    # MASK = how many low address bits to ignore.
-    put("p_wcr", 1 | (3 << 1) | (3 << 3) | (0xFF << 5) | (a.mask_bits << 24))
+    # DBGWCRn: E, PAC=0b11 (any mode), LSC=0b11 (load or store), BAS=0xff,
+    # MASK = how many low address bits to ignore. Slots left out stay 0, off.
+    for i, (wbase, bits) in enumerate(watches):
+        wcr = 1 | (3 << 1) | (3 << 3) | (0xFF << 5) | (bits << 24)
+        struct.pack_into("<II", blob, off["p_watch"] + 8 * i, wbase, wcr)
     put("p_ring", ring)
     put("p_ring_mask", a.records - 1)
     put("p_orig_dabt", orig_dabt | 1)
@@ -190,7 +207,8 @@ def main():
           (ring, a.records, (RING_HDR + a.records * REC) // 1024))
     print("heap start          %#010x -> %#010x  (literal at +%#x); %s"
           % (x, heap, lit_off, heap_left))
-    print("watching            %#010x + %#x" % (a.d11, 1 << a.mask_bits))
+    for wbase, bits in watches:
+        print("watching            %#010x + %#x" % (wbase, 1 << bits))
     print("image               %d -> %d bytes" % (orig_len, len(fw)))
     print()
     print("insmod efw_monitor_dbg ring=%#x d11=%#x" % (ring, a.d11))
