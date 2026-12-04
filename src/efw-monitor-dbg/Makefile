@@ -15,9 +15,14 @@ define KernelPackage/efw-monitor-dbg
 endef
 
 define KernelPackage/efw-monitor-dbg/description
- Reads, through BAR2, the ring buffer that a firmware patched with
+ Drains, through BAR2, the ring buffer that a firmware patched with
  tools/patch_fw.py fills with one record per d11 register access, and serves
- it as text on debugfs. Read-only; runs with brcmfmac loaded. See README.
+ it as text on debugfs. Runs with brcmfmac loaded. See README.
+endef
+
+define Build/Prepare
+	$(call Build/Prepare/Default)
+	$(CP) $(CURDIR)/../efw-common/. $(PKG_BUILD_DIR)/
 endef
 
 define Build/Compile

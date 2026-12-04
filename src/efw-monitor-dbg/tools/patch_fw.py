@@ -1,42 +1,51 @@
 #!/usr/bin/env python3
-"""Append the efw_monitor_dbg blob to a Broadcom firmware image and hook it in.
+"""Add the efw_monitor_dbg tracer to a Broadcom CA7 firmware image.
 
-Three words of the image change:
+The tracer and the ring header are appended past the end of the image; the
+records follow them in RAM, outside the file. The firmware is told about it by
+moving the start of its heap: the literal that hnd_arena_init receives as the
+heap base is raised from X to past the ring, so nothing of the firmware ever
+lands there.
 
-  +0x00  the reset word brcmfmac copies to tcm+0 and the core runs first:
-         re-aimed at our trampoline, which sets up debug and then continues
-         to the firmware's real entry.
-  +0x2c  Prefetch Abort entry of the vector table the firmware's startup
-         copies to address 0 (from image +0x20). Both tables are patched,
-         since they are identical and only one is live.
-  +0x30  Data Abort entry of the same.
+Words of the image that change:
 
-Everything else is appended past the end of the image: the blob, then a
-zeroed ring buffer. Nothing in the original image moves.
+  +0x00               the reset word, re-aimed at the tracer's trampoline
+  +0x0c/+0x10         Prefetch / Data Abort of both vector tables (the one at
+  +0x2c/+0x30         +0x20 is the one the startup copies to address 0)
+  heap literal        X -> past the ring
 
-  ./patch_fw.py in.bin out.bin --d11 0x18001000
+The heap literal is per image. Known images are recognised by their FWID; for
+another one, find the word with --heap-literal (file offset of the literal
+loaded into r0 just before the call to hnd_arena_init).
+
+  ./patch_fw.py brcmfmac4366c-pcie.bin traced.bin --d11 0x18001000
 """
-import argparse, struct, sys
+import argparse, os, re, struct, sys
 
+HERE = os.path.dirname(os.path.abspath(__file__))
 RAMBASE = 0x200000
-P_WATCH_BASE, P_WATCH_CTRL, P_RING, P_RING_MASK = 4, 8, 12, 16
-P_ORIG_DABT, P_ORIG_PABT, P_FW_ENTRY = 20, 24, 28
-RING_HDR = 16
+MAGIC = 0x4D574645
+RING_HDR = 32
 REC = 16
+
+# FWID: (file offset of the heap-base literal, its value)
+KNOWN = {
+    "01-d2cbb8fd": (0xE6F34, 0x311984),   # 4366c0 10.28.2 (r769115), linux-firmware
+}
 
 
 def read_offsets(path):
-    """Entry points, as tracer/build.sh wrote them next to the blob, so the
-    blob and this script cannot drift apart."""
     try:
         text = open(path).read()
     except OSError:
         sys.exit("cannot read %s: rebuild the blob with tracer/build.sh" % path)
     off = dict(l.split("=", 1) for l in text.split() if "=" in l)
+    need = ("tramp", "dabt", "pabt", "p_wvr", "p_wcr", "p_ring", "p_ring_mask",
+            "p_orig_dabt", "p_orig_pabt", "p_fw_entry")
     try:
-        return {k: int(off[k], 0) for k in ("tramp", "dabt", "pabt")}
+        return {k: int(off[k], 0) for k in need}
     except KeyError as e:
-        sys.exit("%s has no entry for %s" % (path, e))
+        sys.exit("%s has no entry for %s: rebuild with tracer/build.sh" % (path, e))
 
 
 def bw_encode(frm, to):
@@ -66,12 +75,38 @@ def bw_decode(word, at):
     return at + 4 + off
 
 
+def word(buf, off):
+    return struct.unpack_from("<I", buf, off)[0]
+
+
+def heap_literal(fw, rambase, override):
+    end = rambase + len(fw)
+    if override is not None:
+        off = override
+        if not 0 <= off <= len(fw) - 4:
+            sys.exit("--heap-literal %#x is outside the image" % off)
+        x = word(fw, off)
+        if not end - 0x10000 <= x <= end:
+            sys.exit("word at %#x is %#x, not an address near the image end %#x"
+                     % (off, x, end))
+        return off, x
+    m = re.search(rb"FWID: ([0-9a-f]+-[0-9a-f]+)", fw)
+    fwid = m.group(1).decode() if m else None
+    if fwid not in KNOWN:
+        sys.exit("image FWID %s is not a known one: give --heap-literal" % fwid)
+    off, x = KNOWN[fwid]
+    if word(fw, off) != x:
+        sys.exit("FWID %s, but the word at %#x is %#x, not %#x"
+                 % (fwid, off, word(fw, off), x))
+    return off, x
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("infile")
     ap.add_argument("outfile")
-    ap.add_argument("--blob", default="../tracer/tracer.bin")
+    ap.add_argument("--blob", default=os.path.join(HERE, "..", "tracer", "tracer.bin"))
     ap.add_argument("--offsets", default=None,
                     help="default: the blob's path with .offsets instead of .bin")
     ap.add_argument("--d11", type=lambda x: int(x, 0), default=0x18001000,
@@ -81,48 +116,65 @@ def main():
     ap.add_argument("--records", type=int, default=8192,
                     help="ring capacity in records, a power of two (default 8192)")
     ap.add_argument("--rambase", type=lambda x: int(x, 0), default=RAMBASE)
+    ap.add_argument("--heap-literal", type=lambda x: int(x, 0), default=None,
+                    help="file offset of the heap-base literal, for an image "
+                         "this script does not know")
     a = ap.parse_args()
 
-    if a.records & (a.records - 1):
-        sys.exit("--records must be a power of two")
+    if a.records < 16 or a.records & (a.records - 1):
+        sys.exit("--records must be a power of two, at least 16")
     if not 3 <= a.mask_bits <= 31:
         sys.exit("--mask-bits must be 3..31")
     if a.d11 & ((1 << a.mask_bits) - 1):
         sys.exit("--d11 must be aligned to the watched size")
 
-    off = read_offsets(a.offsets or a.blob.rsplit(".", 1)[0] + ".offsets")
+    off = read_offsets(a.offsets or os.path.splitext(a.blob)[0] + ".offsets")
     fw = bytearray(open(a.infile, "rb").read())
     blob = bytearray(open(a.blob, "rb").read())
-    if struct.unpack_from("<I", blob)[0] != 0x4D574645:
+    if word(blob, 0) != MAGIC:
         sys.exit("blob does not start with the 'EFWM' parameter block")
+    if struct.pack("<I", MAGIC) in fw:
+        sys.exit("%s already carries the tracer: patch the original" % a.infile)
+    if fw[0x00:0x20] != fw[0x20:0x40]:
+        sys.exit("the two vector tables at +0x00 and +0x20 differ: unknown layout")
 
-    orig_reset = struct.unpack_from("<I", fw, 0)[0]
-    fw_entry = bw_decode(orig_reset, 0)
-    orig_pabt = bw_decode(struct.unpack_from("<I", fw, 0x2C)[0], 0x0C)
-    orig_dabt = bw_decode(struct.unpack_from("<I", fw, 0x30)[0], 0x10)
+    lit_off, x = heap_literal(fw, a.rambase, a.heap_literal)
+    fw_entry = bw_decode(word(fw, 0x00), 0x00)
+    orig_pabt = bw_decode(word(fw, 0x2C), 0x0C)
+    orig_dabt = bw_decode(word(fw, 0x30), 0x10)
 
-    # Our region starts on the first 4 KiB boundary past the image.
-    base_off = (len(fw) + 0xFFF) & ~0xFFF
-    base = a.rambase + base_off
-    ring = base + ((len(blob) + 0xF) & ~0xF)
-    total = ring - a.rambase + RING_HDR + a.records * REC
+    # Past the file, which keeps its post-link trailer, then the ring.
+    base = (a.rambase + len(fw) + 0x3F) & ~0x3F
+    ring = (base + len(blob) + 0x1F) & ~0x1F
+    heap = (ring + RING_HDR + a.records * REC + 0xF) & ~0xF
 
-    struct.pack_into("<I", blob, P_WATCH_BASE, a.d11)
+    if fw[0x6C:0x70] == b"RAMS":
+        top = a.rambase + word(fw, 0x70)
+        if heap >= top:
+            sys.exit("ring ends at %#x, past the top of RAM %#x" % (heap, top))
+        heap_left = "%d KiB left to the heap below the top of RAM %#x" % ((top - heap) // 1024, top)
+    else:
+        heap_left = "RAM size not in the image, check the heap still fits"
+
+    def put(sym, val):
+        struct.pack_into("<I", blob, off[sym], val)
+
+    put("p_wvr", a.d11)
     # DBGWCR0: E, PAC=0b11 (any mode), LSC=0b11 (load or store), BAS=0xff,
     # MASK = how many low address bits to ignore.
-    struct.pack_into("<I", blob, P_WATCH_CTRL,
-                     1 | (3 << 1) | (3 << 3) | (0xFF << 5) | (a.mask_bits << 24))
-    struct.pack_into("<I", blob, P_RING, ring)
-    struct.pack_into("<I", blob, P_RING_MASK, a.records - 1)
-    struct.pack_into("<I", blob, P_ORIG_DABT, orig_dabt | 1)
-    struct.pack_into("<I", blob, P_ORIG_PABT, orig_pabt | 1)
-    struct.pack_into("<I", blob, P_FW_ENTRY, fw_entry | 1)
+    put("p_wcr", 1 | (3 << 1) | (3 << 3) | (0xFF << 5) | (a.mask_bits << 24))
+    put("p_ring", ring)
+    put("p_ring_mask", a.records - 1)
+    put("p_orig_dabt", orig_dabt | 1)
+    put("p_orig_pabt", orig_pabt | 1)
+    put("p_fw_entry", fw_entry | 1)
 
-    fw.extend(b"\x00" * (base_off - len(fw)))
+    orig_len = len(fw)
+    fw.extend(b"\x00" * (base - a.rambase - len(fw)))
     fw.extend(blob)
-    fw.extend(b"\x00" * (total - len(fw)))
+    fw.extend(b"\x00" * (ring + RING_HDR - a.rambase - len(fw)))
 
-    # The reset word runs at address 0; the vector entries at 0x0c and 0x10.
+    struct.pack_into("<I", fw, lit_off, heap)
     struct.pack_into("<I", fw, 0x00, bw_encode(0x00, base + off["tramp"]))
     for voff in (0x0C, 0x2C):
         struct.pack_into("<I", fw, voff, bw_encode(0x0C, base + off["pabt"]))
@@ -133,13 +185,15 @@ def main():
 
     print("firmware entry      %#010x" % fw_entry)
     print("original dabt/pabt  %#010x / %#010x" % (orig_dabt, orig_pabt))
-    print("tracer base         %#010x  (trampoline %#010x)" % (base, base + off["tramp"]))
+    print("tracer              %#010x  (trampoline %#010x)" % (base, base + off["tramp"]))
     print("ring                %#010x  %d records, %d KiB" %
           (ring, a.records, (RING_HDR + a.records * REC) // 1024))
+    print("heap start          %#010x -> %#010x  (literal at +%#x); %s"
+          % (x, heap, lit_off, heap_left))
     print("watching            %#010x + %#x" % (a.d11, 1 << a.mask_bits))
-    print("image               %d -> %d bytes" % (base_off, len(fw)))
+    print("image               %d -> %d bytes" % (orig_len, len(fw)))
     print()
-    print("insmod efw_monitor_dbg ring=%#x records=%d" % (ring, a.records))
+    print("insmod efw_monitor_dbg ring=%#x d11=%#x" % (ring, a.d11))
 
 
 if __name__ == "__main__":
