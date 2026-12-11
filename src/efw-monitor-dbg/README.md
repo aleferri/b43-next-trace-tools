@@ -134,7 +134,9 @@ To revert, `rm -r /tmp/fw` and reload brcmfmac, or reboot: the image in
 
 The ring never overwrites. When it is full the tracer counts the record as
 dropped and the trace says `# dropped N records`; with no reader at all it
-keeps the first 8192 accesses of init. `--records` makes it larger.
+keeps the first 8192 accesses of init. `--records` makes it larger. When the
+firmware is loaded again the trace says `# ring restarted` and `seq` starts
+again from 0.
 
 ### The trace
 

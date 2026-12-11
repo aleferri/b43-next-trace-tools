@@ -78,6 +78,8 @@ struct tracer {
 	void __iomem *recs;	/* mapped once the header gives the size */
 	u32 nrec;
 	u32 dropped_seen;
+	u32 tail_seen;		/* the tail last written; the firmware resets it on boot */
+	bool tail_known;
 	struct dentry *dir;
 	struct mutex lock;	/* one reader at a time, and the fields above */
 	__le32 raw[BATCH][REC_WORDS];
@@ -294,6 +296,11 @@ static size_t drain(size_t room)
 	tail = ioread32(t->hdr + R_TAIL);
 	dropped = ioread32(t->hdr + R_DROPPED);
 
+	if (t->tail_known && tail != t->tail_seen) {
+		len += scnprintf(t->buf + len, LINE_MAX,
+				 "# ring restarted: the firmware was reloaded\n");
+		t->dropped_seen = 0;
+	}
 	if ((s32)(head - tail) < 0 || head - tail > t->nrec) {
 		/* A tail written across a firmware reload. */
 		len += scnprintf(t->buf + len, LINE_MAX,
@@ -317,6 +324,8 @@ static size_t drain(size_t room)
 	memcpy_fromio(t->raw[k], t->recs, (n - k) * REC_BYTES);
 	if (n)
 		iowrite32(tail + n, t->hdr + R_TAIL);
+	t->tail_seen = tail + n;
+	t->tail_known = true;
 out:
 	chip_put();
 	for (i = 0; i < n; i++)
