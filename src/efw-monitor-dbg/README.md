@@ -4,9 +4,10 @@ Records every access the chip's ARM makes to the d11 register window, and to
 up to three more windows, using the Cortex-A7's monitor-mode debug. "Monitor"
 here is ARM's monitor debug mode, not 802.11 monitor mode.
 
-The firmware is patched as a file; nothing is reflashed. brcmfmac loads the
-file into dongle RAM on every `modprobe`, and it can be told to take it from
-`/tmp`, so the flash is never written and a reboot reverts.
+The firmware is patched as a file; nothing is reflashed. brcmfmac and dhd
+load the file into dongle RAM every time they load the driver, and both can be
+told to take it from elsewhere, so the flash is never written and a reboot
+reverts.
 
 Three pieces:
 
@@ -17,7 +18,7 @@ Three pieces:
   start of the firmware's heap, and re-aims the reset word and the two abort
   vectors. Needs no ARM toolchain.
 - `src/` — a host module that drains the ring through BAR2 and serves it on
-  debugfs, with brcmfmac loaded.
+  debugfs, with brcmfmac or dhd loaded.
 
 ## How an access is traced
 
@@ -64,7 +65,9 @@ with the file offset of the word loaded into `r0` before the call to
 
 ## Use
 
-The steps are for OpenWrt; elsewhere only where the files go changes.
+The steps are for brcmfmac on OpenWrt; elsewhere only where the files go
+changes. dhd differs in how it loads the image and when the ring can be read:
+see "With dhd" below.
 
 ### Patch, on the PC
 
@@ -162,7 +165,65 @@ stuck on that access.
 
 BAR2 is read only with brcmfmac bound and not in probe or remove, which reset
 the chip. brcmfmac's own recovery reset (after a firmware crash) runs outside
-that lock: stop the reader before triggering one.
+that lock: stop the reader before triggering one. `status` says why BAR2 is
+not being read.
+
+### With dhd
+
+Broadcom's own driver (read in bcmdhd 1.579.77.41 for kernel 4.4) loads the
+image the same way for the A7: to `rambase`, reset word to address 0. The
+patch is the same, but `patch_fw.py` only knows the linux-firmware image: for
+a dhd one (`rtecdc.bin`, `fw_bcmdhd.bin`) give `--heap-literal`.
+
+dhd opens the image named by its `firmware_path` parameter at every download;
+a dhd built with `BCMEMBEDIMAGE` carries the image inside and reads no file.
+It downloads at probe, or, built with `ENABLE_INSMOD_NO_FW_LOAD` (Android),
+every time its interface comes up.
+
+dhd resets the chip, and may power it off, outside the device lock, so with
+`dhd=1` the module hooks it with kprobes instead. These, at entry, close the
+gate before dhd touches the chip:
+
+| | |
+|---|---|
+| `pcie_watchdog_reset` | every chip watchdog: attach, release, remove, the `pcie_wd_reset` iovar |
+| `dhd_bus_download_firmware` | SYS_MEM reset, then the image |
+| `dhdpcie_free_irq` | first step of power off and remove |
+| `dhd_bus_release_dongle` | power off; with `DONGLE_ENABLE_ISOLATION` there is no watchdog |
+| `dhdpcie_bus_release` | remove |
+
+and a kretprobe opens it when `dhd_bus_download_firmware` returns success,
+with the ARM running the new image. The gate is a spinlock held across every
+BAR2 access, so a reset never starts in the middle of one, and reading starts
+with the firmware's first instruction. If dhd is a module loaded after this
+one, it is hooked as it loads, before its init runs; one already running is
+read from its next download. Removing dhd unhooks it. Needs `CONFIG_KPROBES`
+and `CONFIG_KRETPROBES`.
+
+```sh
+insmod efw_monitor_dbg.ko ring=0x311e40 d11=0x18001000 dhd=1
+cat /sys/kernel/debug/efw_monitor_dbg/trace | nc PC_IP 5000 &
+insmod dhd.ko firmware_path=/tmp/traced.bin
+```
+
+A kprobe sees only real calls. All but `dhd_bus_release_dongle` are called
+from a file other than the one defining them, so only LTO could inline them;
+check a dhd you did not build, and `dhd_bus_release_dongle` always:
+
+```sh
+arm-linux-gnueabi-objdump -dr dhd.ko | awk '/^[0-9a-f]+ <.*>:$/ {f=$2}
+  /R_ARM_(CALL|JUMP24)/ && $NF ~ /^(pcie_watchdog_reset|dhd_bus_download_firmware|dhdpcie_free_irq|dhd_bus_release_dongle|dhdpcie_bus_release)$/ {print f, $NF}' | sort | uniq -c
+```
+
+Every caller listed in the sources should be there (`dhd_bus_devreset` twice
+for the power off). A dhd of another version may reset the chip from
+elsewhere: read its `pcie_watchdog_reset`, `si_core_reset` and power callers
+before trusting the list.
+
+Each download restarts the ring: the trace says `# ring restarted`. A dhd
+built with `DHD_PCIE_RUNTIMEPM` puts the device in D3 when idle, which no hook
+sees: BAR2 is not read out of D0, but turn it off (`idletime` iovar 0) before
+capturing.
 
 ## What a watchpoint cannot see
 
