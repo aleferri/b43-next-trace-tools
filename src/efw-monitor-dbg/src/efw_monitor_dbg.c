@@ -9,12 +9,17 @@
  * the tracer counts the record as dropped, so without a reader it keeps the
  * first records of init, and a reader that keeps up loses nothing.
  *
- * BAR2 is touched only with the device lock held and brcmfmac bound: probe
- * and remove, which reset the chip and can leave SYS_MEM down, hold that lock.
+ * BAR2 is touched only while the chip can answer. brcmfmac resets it only in
+ * probe and remove, which hold the device lock: BAR2 is read with that lock
+ * held and the driver bound. dhd (dhd=1) also resets the chip and powers it off
+ * and on outside that lock. Kprobes on the functions it does that through close
+ * a gate before the reset starts, and a kretprobe opens it once the firmware
+ * download has started the ARM. The gate is a spinlock held across every BAR2
+ * access, so no reset starts in the middle of one.
  *
  *   insmod efw_monitor_dbg ring=0x311e40 d11=0x18001000   (patch_fw.py prints it)
  *   cat /sys/kernel/debug/efw_monitor_dbg/trace | nc PC_IP 5000 &
- *   modprobe brcmfmac
+ *   modprobe brcmfmac            (dhd: dhd=1 above, then load dhd)
  *
  * A read blocks until there are records (O_NONBLOCK: -EAGAIN), so the cat can
  * be started before the driver.
@@ -30,6 +35,8 @@
 #include <linux/uaccess.h>
 #include <linux/slab.h>
 #include <linux/mutex.h>
+#include <linux/spinlock.h>
+#include <linux/kprobes.h>
 
 #include "efw_compat.h"
 #include "efw_pci.h"
@@ -71,6 +78,10 @@ static unsigned int poll_ms = 20;
 module_param(poll_ms, uint, 0444);
 MODULE_PARM_DESC(poll_ms, "how often a blocked read looks at the ring (default 20 ms)");
 
+static bool dhd;
+module_param(dhd, bool, 0444);
+MODULE_PARM_DESC(dhd, "the driver is dhd: read BAR2 only from a firmware download to the next chip reset, seen with kprobes");
+
 struct tracer {
 	struct pci_dev *pdev;
 	resource_size_t bar2, bar2_len;
@@ -82,26 +93,161 @@ struct tracer {
 	bool tail_known;
 	struct dentry *dir;
 	struct mutex lock;	/* one reader at a time, and the fields above */
+	spinlock_t gate;	/* dhd: held across BAR2 accesses, and by the hooks */
+	unsigned long gate_flags;
+	bool running;		/* dhd: firmware downloaded, chip not reset since */
 	__le32 raw[BATCH][REC_WORDS];
 	char buf[BATCH * LINE_MAX];
 };
 
 static struct tracer *t;
 
-/* Returns with the device lock held if BAR2 can be read. */
-static bool chip_get(void)
+/* --- dhd ------------------------------------------------------------------ */
+
+/*
+ * dhd calls one of these before every chip watchdog, SYS_MEM reset, power off
+ * and remove; with DONGLE_ENABLE_ISOLATION there is no watchdog, and power off
+ * goes through dhdpcie_free_irq, or dhd_bus_release_dongle without an IRQ.
+ * All but dhd_bus_release_dongle are called from a file other than their own,
+ * so without LTO they are never inlined into their caller.
+ */
+static const char * const dhd_resets[] = {
+	"pcie_watchdog_reset",
+	"dhd_bus_download_firmware",
+	"dhdpcie_free_irq",
+	"dhd_bus_release_dongle",
+	"dhdpcie_bus_release",
+};
+
+static struct kprobe reset_kp[ARRAY_SIZE(dhd_resets)];
+static struct kretprobe started_krp;
+static bool hooked;
+static DEFINE_MUTEX(hooks_lock);	/* the three above */
+
+static void set_running(bool on)
 {
-	if (!device_trylock(&t->pdev->dev))
-		return false;
-	if (t->pdev->dev.driver)
-		return true;
-	device_unlock(&t->pdev->dev);
-	return false;
+	unsigned long flags;
+
+	spin_lock_irqsave(&t->gate, flags);
+	t->running = on;
+	spin_unlock_irqrestore(&t->gate, flags);
+}
+
+static int dhd_reset(struct kprobe *kp, struct pt_regs *regs)
+{
+	set_running(false);
+	return 0;
+}
+
+/* dhd_bus_download_firmware returns once the ARM runs the new image. */
+static int dhd_started(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	if ((int)regs_return_value(regs) >= 0)
+		set_running(true);
+	return 0;
+}
+
+/* Hook dhd if its functions are loaded; with hooks_lock held. */
+static void dhd_hook(void)
+{
+	unsigned int i;
+	int rc;
+
+	for (i = 0; i < ARRAY_SIZE(dhd_resets); i++) {
+		memset(&reset_kp[i], 0, sizeof(reset_kp[i]));
+		reset_kp[i].symbol_name = dhd_resets[i];
+		reset_kp[i].pre_handler = dhd_reset;
+		rc = register_kprobe(&reset_kp[i]);
+		if (rc)
+			goto undo;
+	}
+	memset(&started_krp, 0, sizeof(started_krp));
+	started_krp.kp.symbol_name = "dhd_bus_download_firmware";
+	started_krp.handler = dhd_started;
+	started_krp.maxactive = 4;
+	rc = register_kretprobe(&started_krp);
+	if (rc)
+		goto undo;
+	hooked = true;
+	pr_info(DRV ": dhd hooked\n");
+	return;
+
+undo:
+	if (i)
+		pr_err(DRV ": %s: cannot hook it (%d), BAR2 is not read\n",
+		       i < ARRAY_SIZE(dhd_resets) ? dhd_resets[i] : "dhd_bus_download_firmware",
+		       rc);
+	while (i--)
+		unregister_kprobe(&reset_kp[i]);
+}
+
+static void dhd_unhook(void)
+{
+	unsigned int i;
+
+	set_running(false);
+	unregister_kretprobe(&started_krp);
+	for (i = 0; i < ARRAY_SIZE(dhd_resets); i++)
+		unregister_kprobe(&reset_kp[i]);
+	hooked = false;
+}
+
+/* dhd as a module: hooked as it comes, before its init downloads anything. */
+static int dhd_module_event(struct notifier_block *nb, unsigned long ev, void *data)
+{
+	struct module *mod = data;
+
+	mutex_lock(&hooks_lock);
+	if (ev == MODULE_STATE_COMING && !hooked)
+		dhd_hook();
+	else if (ev == MODULE_STATE_GOING && hooked &&
+		 within_module((unsigned long)reset_kp[0].addr, mod))
+		dhd_unhook();
+	mutex_unlock(&hooks_lock);
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block dhd_nb = {
+	.notifier_call = dhd_module_event,
+};
+
+/* --- BAR2 ------------------------------------------------------------------ */
+
+/* NULL if BAR2 can be read, until chip_put(); else why it cannot. */
+static const char *chip_get(void)
+{
+	struct device *dev = &t->pdev->dev;
+	const char *why = NULL;
+
+	if (dhd) {
+		spin_lock_irqsave(&t->gate, t->gate_flags);
+		if (!t->running)
+			why = hooked ? "dhd has not started the firmware since the last chip reset"
+				     : "dhd not hooked: not loaded yet";
+		else if (!pci_is_enabled(t->pdev) || t->pdev->current_state != PCI_D0)
+			why = "device disabled or not in D0";
+		if (why)
+			spin_unlock_irqrestore(&t->gate, t->gate_flags);
+		return why;
+	}
+
+	if (!device_trylock(dev))
+		return "probe or remove in progress";
+	if (!dev->driver)
+		why = "no driver bound";
+	else if (strcmp(dev->driver->name, "brcmfmac"))
+		why = "the driver is not brcmfmac: for dhd load with dhd=1";
+	if (why)
+		device_unlock(dev);
+	return why;
 }
 
 static void chip_put(void)
 {
-	device_unlock(&t->pdev->dev);
+	if (dhd)
+		spin_unlock_irqrestore(&t->gate, t->gate_flags);
+	else
+		device_unlock(&t->pdev->dev);
 }
 
 static int set_records(u32 mask)
@@ -281,7 +427,7 @@ static size_t drain(size_t room)
 	u32 head, tail = 0, dropped, n = 0, first, k, i;
 	size_t len = 0;
 
-	if (!chip_get())
+	if (chip_get())
 		return 0;
 	if (ioread32(t->hdr + R_MAGIC) != RING_MAGIC ||
 	    set_records(ioread32(t->hdr + R_MASK)))
@@ -361,12 +507,14 @@ static const struct file_operations trace_fops = {
 static int status_show(struct seq_file *m, void *v)
 {
 	u32 magic, head, tail, dropped, mask, step, dscr, auth;
+	const char *why;
 
 	seq_printf(m, "device   %s\nring     %#x\n", pci_name(t->pdev), ring);
 	mutex_lock(&t->lock);
-	if (!chip_get()) {
+	why = chip_get();
+	if (why) {
 		mutex_unlock(&t->lock);
-		seq_puts(m, "-- brcmfmac not bound, or probing/removing: BAR2 not read\n");
+		seq_printf(m, "-- BAR2 not read: %s\n", why);
 		return 0;
 	}
 	magic = ioread32(t->hdr + R_MAGIC);
@@ -431,6 +579,7 @@ static int __init efw_monitor_dbg_init(void)
 	if (!t)
 		return -ENOMEM;
 	mutex_init(&t->lock);
+	spin_lock_init(&t->gate);
 
 	t->pdev = find_radio();
 	if (!t->pdev) {
@@ -444,13 +593,26 @@ static int __init efw_monitor_dbg_init(void)
 		pr_err(DRV ": ring %#x is past the end of BAR2\n", ring);
 		goto err;
 	}
-	/* No pci_request_region: brcmfmac owns this BAR. */
+	/* No pci_request_region: the driver owns this BAR. */
 	t->hdr = ioremap(t->bar2 + ring, t->bar2_len - ring);
 	if (!t->hdr) {
 		rc = -ENOMEM;
 		goto err;
 	}
 	t->recs = t->hdr + R_RECORDS;
+
+	if (dhd) {
+		rc = register_module_notifier(&dhd_nb);
+		if (rc) {
+			iounmap(t->hdr);
+			goto err;
+		}
+		mutex_lock(&hooks_lock);
+		dhd_hook();
+		mutex_unlock(&hooks_lock);
+		if (hooked)
+			pr_info(DRV ": dhd was already loaded: BAR2 is read from its next firmware download\n");
+	}
 
 	t->dir = debugfs_create_dir(DRV, NULL);
 	debugfs_create_file("trace", 0400, t->dir, NULL, &trace_fops);
@@ -467,6 +629,13 @@ err:
 static void __exit efw_monitor_dbg_exit(void)
 {
 	debugfs_remove_recursive(t->dir);
+	if (dhd) {
+		unregister_module_notifier(&dhd_nb);
+		mutex_lock(&hooks_lock);
+		if (hooked)
+			dhd_unhook();
+		mutex_unlock(&hooks_lock);
+	}
 	iounmap(t->hdr);
 	pci_dev_put(t->pdev);
 	kfree(t);
