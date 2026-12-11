@@ -74,8 +74,8 @@ MODULE_PARM_DESC(poll_ms, "how often a blocked read looks at the ring (default 2
 struct tracer {
 	struct pci_dev *pdev;
 	resource_size_t bar2, bar2_len;
-	void __iomem *hdr;
-	void __iomem *recs;	/* mapped once the header gives the size */
+	void __iomem *hdr;	/* the ring, mapped to the end of BAR2 */
+	void __iomem *recs;
 	u32 nrec;
 	u32 dropped_seen;
 	u32 tail_seen;		/* the tail last written; the firmware resets it on boot */
@@ -104,20 +104,15 @@ static void chip_put(void)
 	device_unlock(&t->pdev->dev);
 }
 
-static int map_records(u32 mask)
+static int set_records(u32 mask)
 {
 	u32 n = mask + 1;
 
-	if (t->recs && t->nrec == n)
-		return 0;
 	if (!n || (n & mask) || n > MAX_RECORDS ||
 	    ring + R_RECORDS + (u64)n * REC_BYTES > t->bar2_len)
 		return -EINVAL;
-	if (t->recs)
-		iounmap(t->recs);
-	t->recs = ioremap(t->bar2 + ring + R_RECORDS, (size_t)n * REC_BYTES);
-	t->nrec = t->recs ? n : 0;
-	return t->recs ? 0 : -ENOMEM;
+	t->nrec = n;
+	return 0;
 }
 
 /* --- Decoding the recorded instruction --------------------------------- */
@@ -289,7 +284,7 @@ static size_t drain(size_t room)
 	if (!chip_get())
 		return 0;
 	if (ioread32(t->hdr + R_MAGIC) != RING_MAGIC ||
-	    map_records(ioread32(t->hdr + R_MASK)))
+	    set_records(ioread32(t->hdr + R_MASK)))
 		goto out;
 
 	head = ioread32(t->hdr + R_HEAD);
@@ -450,11 +445,12 @@ static int __init efw_monitor_dbg_init(void)
 		goto err;
 	}
 	/* No pci_request_region: brcmfmac owns this BAR. */
-	t->hdr = ioremap(t->bar2 + ring, R_RECORDS);
+	t->hdr = ioremap(t->bar2 + ring, t->bar2_len - ring);
 	if (!t->hdr) {
 		rc = -ENOMEM;
 		goto err;
 	}
+	t->recs = t->hdr + R_RECORDS;
 
 	t->dir = debugfs_create_dir(DRV, NULL);
 	debugfs_create_file("trace", 0400, t->dir, NULL, &trace_fops);
@@ -471,8 +467,6 @@ err:
 static void __exit efw_monitor_dbg_exit(void)
 {
 	debugfs_remove_recursive(t->dir);
-	if (t->recs)
-		iounmap(t->recs);
 	iounmap(t->hdr);
 	pci_dev_put(t->pdev);
 	kfree(t);
