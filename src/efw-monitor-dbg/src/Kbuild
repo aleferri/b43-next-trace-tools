@@ -1,1 +1,2 @@
 obj-m += efw_monitor_dbg.o
+ccflags-y += -I$(src)/../../efw-common

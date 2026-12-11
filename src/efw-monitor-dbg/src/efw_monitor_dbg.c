@@ -31,6 +31,7 @@
 #include <linux/slab.h>
 #include <linux/mutex.h>
 
+#include "efw_compat.h"
 #include "efw_pci.h"
 
 #define DRV "efw_monitor_dbg"
@@ -159,11 +160,10 @@ static void decode_t16(u16 hw, struct access *a)
 			return;
 		}
 		break;
-	case 0xb:
-		if ((hw & 0x0600) != 0x0400)	/* PUSH / POP */
-			break;
-		fallthrough;
+	case 0xb:				/* PUSH / POP */
 	case 0xc:				/* STM / LDM */
+		if ((hw >> 12) == 0xb && (hw & 0x0600) != 0x0400)
+			break;
 		a->size = '*';
 		a->rt = -1;
 		return;

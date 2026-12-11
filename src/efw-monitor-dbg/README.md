@@ -180,6 +180,14 @@ Drop this directory and `../efw-common` into an OpenWrt 25.12.6 SDK for
 bcm53xx/generic as `package/kernel/efw-monitor-dbg` and
 `package/kernel/efw-common`, then `make package/efw-monitor-dbg/compile V=s`,
 and install the resulting `kmod-efw-monitor-dbg` package on the router.
+
+Elsewhere, e.g. a vendor kernel 4.4, build out of tree against the configured
+tree of the kernel the device runs (4.4 or later):
+
+```sh
+make -C src KDIR=/path/to/kernel ARCH=arm CROSS_COMPILE=arm-linux-gnueabi-
+```
+
 `tracer/tracer.bin` and `tracer/tracer.offsets` are pre-built and committed,
 so patching needs no ARM toolchain. If you change `tracer.S`, rebuild both
 with `tracer/build.sh` (`CROSS=` to point at another binutils); `patch_fw.py`
