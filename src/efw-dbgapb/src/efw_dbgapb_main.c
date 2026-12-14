@@ -333,6 +333,7 @@ static int __init efw_dbgapb_init(void)
 		struct chip_cores c;
 		bool found = false;
 		unsigned j;
+		int rc;
 
 		pr_info(DRV ": device %s [%04x:%04x]\n", pci_name(pdev),
 			pdev->vendor, pdev->device);
@@ -344,10 +345,22 @@ static int __init efw_dbgapb_init(void)
 		}
 		if (pci_resource_len(pdev, 0) < EFW_WIN_SIZE)
 			continue;
+		/* A driver normally enables the endpoint in its probe. With
+		 * nothing bound, memory decode can be off (e.g. after the
+		 * previous driver called pci_disable_device()), and an MMIO
+		 * read is then an Unsupported Request completion -- a fatal
+		 * synchronous external abort on arm64. */
+		rc = pci_enable_device_mem(pdev);
+		if (rc) {
+			pr_err(DRV ":   pci_enable_device_mem failed: %d\n", rc);
+			continue;
+		}
 		d.bp.bar0 = ioremap(pci_resource_start(pdev, 0),
 				    pci_resource_len(pdev, 0));
-		if (!d.bp.bar0)
+		if (!d.bp.bar0) {
+			pci_disable_device(pdev);
 			continue;
+		}
 
 		memset(&c, 0, sizeof(c));
 		if (efw_erom_scan(&d.bp, cores_emit, &c)) {
@@ -389,6 +402,7 @@ static int __init efw_dbgapb_init(void)
 		handled++;
 unmap:
 		iounmap(d.bp.bar0);
+		pci_disable_device(pdev);
 	}
 
 	if (!handled)
