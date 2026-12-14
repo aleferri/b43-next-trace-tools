@@ -24,13 +24,14 @@ import argparse, os, re, struct, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 RAMBASE = 0x200000
-MAGIC = 0x4D574645
-RING_HDR = 32
+MAGIC = 0x324D4645
+RING_HDR = 48
 REC = 20
 
 # FWID: (file offset of the heap-base literal, its value)
 KNOWN = {
     "01-d2cbb8fd": (0xE6F34, 0x311984),   # 4366c0 10.28.2 (r769115), linux-firmware
+    "01-ec09f002": (0xD5174, 0x2FFCF4),   # 4366c0 10.10.122.309 (r673690), dhd, Askey RTV1907
 }
 
 
@@ -41,7 +42,8 @@ def read_offsets(path):
         sys.exit("cannot read %s: rebuild the blob with tracer/build.sh" % path)
     off = dict(l.split("=", 1) for l in text.split() if "=" in l)
     need = ("tramp", "dabt", "pabt", "p_watch", "p_watch_end", "p_ring",
-            "p_ring_mask", "p_orig_dabt", "p_orig_pabt", "p_fw_entry")
+            "p_ring_mask", "p_orig_dabt", "p_orig_pabt", "p_fw_entry",
+            "p_skip_sel", "p_block")
     try:
         return {k: int(off[k], 0) for k in need}
     except KeyError as e:
@@ -126,6 +128,17 @@ def main():
                          "watchpoints besides d11's")
     ap.add_argument("--records", type=int, default=8192,
                     help="ring capacity in records, a power of two (default 8192)")
+    ap.add_argument("--skip-sel", type=lambda x: int(x, 0), action="append",
+                    default=[], metavar="SEL",
+                    help="do not record the d11 object window's data port "
+                         "(0x164-0x167) while d11+0x160 selects SEL; repeat "
+                         "for each. 0 and 8 are the ucode memories of the PSM "
+                         "and the PSM-X, whose words the image holds")
+    ap.add_argument("--block", type=lambda x: int(x, 0), default=0,
+                    metavar="POLLS",
+                    help="on a full ring, poll the host's tail up to POLLS "
+                         "times, with interrupts masked, before dropping "
+                         "(default 0: drop at once)")
     ap.add_argument("--rambase", type=lambda x: int(x, 0), default=RAMBASE)
     ap.add_argument("--heap-literal", type=lambda x: int(x, 0), default=None,
                     help="file offset of the heap-base literal, for an image "
@@ -134,6 +147,13 @@ def main():
 
     if a.records < 16 or a.records & (a.records - 1):
         sys.exit("--records must be a power of two, at least 16")
+    skip_sel = 0
+    for sel in a.skip_sel:
+        if not 0 <= sel <= 31:
+            sys.exit("--skip-sel %d: selects are 0..31" % sel)
+        skip_sel |= 1 << sel
+    if not 0 <= a.block <= 0xFFFFFFFF:
+        sys.exit("--block must fit in 32 bits")
     watches = [(a.d11, a.mask_bits)] + a.watch
     for wbase, bits in watches:
         if not 3 <= bits <= 31:
@@ -148,8 +168,8 @@ def main():
     fw = bytearray(open(a.infile, "rb").read())
     blob = bytearray(open(a.blob, "rb").read())
     if word(blob, 0) != MAGIC:
-        sys.exit("blob does not start with the 'EFWM' parameter block")
-    if struct.pack("<I", MAGIC) in fw:
+        sys.exit("blob does not start with the 'EFM2' parameter block")
+    if struct.pack("<I", MAGIC) in fw or struct.pack("<I", 0x4D574645) in fw:
         sys.exit("%s already carries the tracer: patch the original" % a.infile)
     if fw[0x00:0x20] != fw[0x20:0x40]:
         sys.exit("the two vector tables at +0x00 and +0x20 differ: unknown layout")
@@ -185,6 +205,8 @@ def main():
     put("p_orig_dabt", orig_dabt | 1)
     put("p_orig_pabt", orig_pabt | 1)
     put("p_fw_entry", fw_entry | 1)
+    put("p_skip_sel", skip_sel)
+    put("p_block", a.block)
 
     orig_len = len(fw)
     fw.extend(b"\x00" * (base - a.rambase - len(fw)))
@@ -209,6 +231,11 @@ def main():
           % (x, heap, lit_off, heap_left))
     for wbase, bits in watches:
         print("watching            %#010x + %#x" % (wbase, 1 << bits))
+    if a.skip_sel:
+        print("skipping            d11+0x164 with select %s"
+              % ", ".join(str(s) for s in sorted(set(a.skip_sel))))
+    print("full ring           %s" % ("poll up to %d times" % a.block
+                                      if a.block else "drop"))
     print("image               %d -> %d bytes" % (orig_len, len(fw)))
     print()
     print("insmod efw_monitor_dbg ring=%#x d11=%#x" % (ring, a.d11))

@@ -6,8 +6,9 @@
  * the tracer appends one record per ARM access to the watched windows (d11's
  * and any other) to a ring in dongle RAM; this module drains it through BAR2
  * and serves it as text on debugfs. The ring never overwrites: when it is full
- * the tracer counts the record as dropped, so without a reader it keeps the
- * first records of init, and a reader that keeps up loses nothing.
+ * the tracer waits for the reader as long as the patch told it to, then drops
+ * the record; the next record it keeps comes after a gap record, which says
+ * how many were dropped there, and how many the patch told it to skip.
  *
  * BAR2 is touched only while the chip can answer. brcmfmac resets it only in
  * probe and remove, which hold the device lock: BAR2 is read with that lock
@@ -17,7 +18,7 @@
  * download has started the ARM. The gate is a spinlock held across every BAR2
  * access, so no reset starts in the middle of one.
  *
- *   insmod efw_monitor_dbg ring=0x311e40 d11=0x18001000   (patch_fw.py prints it)
+ *   insmod efw_monitor_dbg ring=0x311f20 d11=0x18001000   (patch_fw.py prints it)
  *   cat /sys/kernel/debug/efw_monitor_dbg/trace | nc PC_IP 5000 &
  *   modprobe brcmfmac            (dhd: dhd=1 above, then load dhd)
  *
@@ -34,6 +35,7 @@
 #include <linux/delay.h>
 #include <linux/uaccess.h>
 #include <linux/slab.h>
+#include <linux/vmalloc.h>
 #include <linux/mutex.h>
 #include <linux/spinlock.h>
 #include <linux/kprobes.h>
@@ -43,7 +45,7 @@
 
 #define DRV "efw_monitor_dbg"
 
-#define RING_MAGIC	0x4d574645u	/* 'EFWM' */
+#define RING_MAGIC	0x324d4645u	/* 'EFM2' */
 
 /* Ring header, as tracer/tracer.S lays it out. */
 #define R_MAGIC		0x00
@@ -54,12 +56,16 @@
 #define R_STEP		0x14
 #define R_DSCR		0x18
 #define R_AUTH		0x1c
-#define R_RECORDS	0x20
+#define R_SKIPPED	0x20
+#define R_WAITS		0x24
+#define R_WAITMAX	0x28
+#define R_RECORDS	0x30
 #define REC_WORDS	5
 #define REC_BYTES	(REC_WORDS * 4)
 #define MAX_RECORDS	(1u << 20)
+#define GAP_PC		0xffffffffu	/* a gap record: dropped, skipped, select */
 
-#define BATCH		64
+#define BATCH		1024
 #define LINE_MAX	96
 
 static u32 ring;
@@ -88,7 +94,6 @@ struct tracer {
 	void __iomem *hdr;	/* the ring, mapped to the end of BAR2 */
 	void __iomem *recs;
 	u32 nrec;
-	u32 dropped_seen;
 	u32 tail_seen;		/* the tail last written; the firmware resets it on boot */
 	bool tail_known;
 	struct dentry *dir;
@@ -367,7 +372,7 @@ static void decode_arm(u32 w, struct access *a)
 	}
 }
 
-/* seq pc state addr op value rt insn */
+/* seq pc state addr op value rt insn; a gap record as a comment */
 static int format_rec(char *buf, u32 seq, const __le32 *raw)
 {
 	u32 pc = le32_to_cpu(raw[0]), addr = le32_to_cpu(raw[1]);
@@ -377,6 +382,10 @@ static int format_rec(char *buf, u32 seq, const __le32 *raw)
 	char where[16], vbuf[20], rbuf[8], ibuf[12];
 	bool thumb = pc & 1, t32 = thumb && (insn & 0xffff) >= 0xe800;
 
+	if (pc == GAP_PC)
+		return scnprintf(buf, LINE_MAX,
+				 "# gap: %u dropped, %u skipped, object select %08x\n",
+				 addr, val, insn);
 	if (!thumb)
 		decode_arm(insn, &a);
 	else if (t32)
@@ -424,7 +433,7 @@ static int format_rec(char *buf, u32 seq, const __le32 *raw)
 /* Format into t->buf what fits in @room bytes; 0 if there is nothing yet. */
 static size_t drain(size_t room)
 {
-	u32 head, tail = 0, dropped, n = 0, first, k, i;
+	u32 head, tail = 0, n = 0, first, k, i;
 	size_t len = 0;
 
 	if (chip_get())
@@ -435,27 +444,16 @@ static size_t drain(size_t room)
 
 	head = ioread32(t->hdr + R_HEAD);
 	tail = ioread32(t->hdr + R_TAIL);
-	dropped = ioread32(t->hdr + R_DROPPED);
 
-	if (t->tail_known && tail != t->tail_seen) {
+	if (t->tail_known && tail != t->tail_seen)
 		len += scnprintf(t->buf + len, LINE_MAX,
 				 "# ring restarted: the firmware was reloaded\n");
-		t->dropped_seen = 0;
-	}
 	if ((s32)(head - tail) < 0 || head - tail > t->nrec) {
 		/* A tail written across a firmware reload. */
 		len += scnprintf(t->buf + len, LINE_MAX,
 				 "# ring reset: head %u tail %u\n", head, tail);
 		tail = head > t->nrec ? head - t->nrec : 0;
 		iowrite32(tail, t->hdr + R_TAIL);
-		t->dropped_seen = 0;
-	}
-	if (dropped != t->dropped_seen) {
-		len += scnprintf(t->buf + len, LINE_MAX,
-				 "# dropped %u records, ring full\n",
-				 dropped > t->dropped_seen ?
-				 dropped - t->dropped_seen : dropped);
-		t->dropped_seen = dropped;
 	}
 
 	n = min3(head - tail, (u32)BATCH, (u32)((room - len) / LINE_MAX));
@@ -507,6 +505,7 @@ static const struct file_operations trace_fops = {
 static int status_show(struct seq_file *m, void *v)
 {
 	u32 magic, head, tail, dropped, mask, step, dscr, auth;
+	u32 skipped, waits, waitmax;
 	const char *why;
 
 	seq_printf(m, "device   %s\nring     %#x\n", pci_name(t->pdev), ring);
@@ -525,6 +524,9 @@ static int status_show(struct seq_file *m, void *v)
 	step = ioread32(t->hdr + R_STEP);
 	dscr = ioread32(t->hdr + R_DSCR);
 	auth = ioread32(t->hdr + R_AUTH);
+	skipped = ioread32(t->hdr + R_SKIPPED);
+	waits = ioread32(t->hdr + R_WAITS);
+	waitmax = ioread32(t->hdr + R_WAITMAX);
 	chip_put();
 	mutex_unlock(&t->lock);
 
@@ -535,6 +537,8 @@ static int status_show(struct seq_file *m, void *v)
 	}
 	seq_printf(m, "head     %u\ntail     %u\npending  %u\ncapacity %u\ndropped  %u\n",
 		   head, tail, head - tail, mask + 1, dropped);
+	seq_printf(m, "skipped  %u\nwaits    %u, the longest %u polls\n",
+		   skipped, waits, waitmax);
 	seq_printf(m, "monitor  %s (DBGDSCRext %#010x)\n",
 		   (dscr & BIT(15)) ? "on" : "OFF -- MDBGen did not stick", dscr);
 	seq_printf(m, "debug    invasive NS:%s S:%s (DBGAUTHSTATUS %#010x)\n",
@@ -575,7 +579,7 @@ static int __init efw_monitor_dbg_init(void)
 		pr_err(DRV ": ring= is required, 4-byte aligned\n");
 		return -EINVAL;
 	}
-	t = kzalloc(sizeof(*t), GFP_KERNEL);
+	t = vzalloc(sizeof(*t));
 	if (!t)
 		return -ENOMEM;
 	mutex_init(&t->lock);
@@ -584,7 +588,7 @@ static int __init efw_monitor_dbg_init(void)
 	t->pdev = find_radio();
 	if (!t->pdev) {
 		pr_err(DRV ": no Broadcom radio%s%s\n", pci ? " at " : "", pci ?: "");
-		kfree(t);
+		vfree(t);
 		return -ENODEV;
 	}
 	t->bar2 = pci_resource_start(t->pdev, 2);
@@ -622,7 +626,7 @@ static int __init efw_monitor_dbg_init(void)
 
 err:
 	pci_dev_put(t->pdev);
-	kfree(t);
+	vfree(t);
 	return rc;
 }
 
@@ -638,7 +642,7 @@ static void __exit efw_monitor_dbg_exit(void)
 	}
 	iounmap(t->hdr);
 	pci_dev_put(t->pdev);
-	kfree(t);
+	vfree(t);
 }
 
 module_init(efw_monitor_dbg_init);

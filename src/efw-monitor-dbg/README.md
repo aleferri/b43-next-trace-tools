@@ -54,8 +54,8 @@ literal (image +0xe6f34); the patcher raises it to the end of the ring.
 ```
 0x311984  X, old heap start; the image's post-link trailer, left as is
 0x311b00  tracer blob
-0x311e40  ring header, then 8192 records of 20 bytes (160 KiB)
-0x339e60  new heap start, about 1 MiB of heap left below the top of RAM
+0x311f20  ring header, then 8192 records of 20 bytes (160 KiB)
+0x339f50  new heap start, about 1 MiB of heap left below the top of RAM
 ```
 
 The heap literal is per image. `patch_fw.py` knows images by their FWID and
@@ -89,6 +89,17 @@ aligned to its size; repeat it for up to three windows besides d11's, e.g.
 `--watch 0x18000000` for chipcommon. An access to any window costs the same
 two exceptions as one to d11.
 
+`--skip-sel SEL` leaves out the accesses to d11's object window data port
+(0x164-0x167) while d11+0x160 selects SEL; repeat it for each select. With
+`--skip-sel 0 --skip-sel 8` the uploads of the PSM's and the PSM-X's ucode,
+whose words the image holds, take no room in the ring. They still cost the two
+exceptions each; the writes to 0x160 are recorded.
+
+`--block POLLS` makes the tracer wait for the reader when the ring is full:
+it polls the tail up to POLLS times, with IRQ and FIQ masked, before it drops
+the record. The firmware is stopped meanwhile, so its timeouts see the wait;
+`status` says how many waits there were and the longest one, in polls.
+
 ### Serve it from /tmp
 
 The kernel looks for firmware in `firmware_class`'s custom path before
@@ -121,7 +132,7 @@ On the router, where brcmfmac is already loaded since boot:
 wifi down
 rmmod brcmfmac_bca      # if lsmod lists it: it holds brcmfmac
 rmmod brcmfmac
-insmod efw_monitor_dbg ring=0x311e40 d11=0x18001000
+insmod efw_monitor_dbg ring=0x311f20 d11=0x18001000
 cat /sys/kernel/debug/efw_monitor_dbg/trace | nc PC_IP 5000 &
 modprobe brcmfmac
 wifi up
@@ -135,11 +146,10 @@ radios, pick one with `pci=0000:01:00.0`.
 To revert, `rm -r /tmp/fw` and reload brcmfmac, or reboot: the image in
 `/lib/firmware` was never touched.
 
-The ring never overwrites. When it is full the tracer counts the record as
-dropped and the trace says `# dropped N records`; with no reader at all it
-keeps the first 8192 accesses of init. `--records` makes it larger. When the
-firmware is loaded again the trace says `# ring restarted` and `seq` starts
-again from 0.
+The ring never overwrites. When it is full, past `--block`'s polls, the
+tracer drops the record; with no reader at all it keeps the first 8192
+accesses of init. `--records` makes it larger. When the firmware is loaded
+again the trace says `# ring restarted` and `seq` starts again from 0.
 
 ### The trace
 
@@ -159,6 +169,22 @@ are not recorded). The value is masked to the access size; for LDRD/STRD it
 is the word at `addr`, then the one at `addr+4`, as `rt` lists them.
 Addresses in the d11 window print as `d11+offset`, the others as they are.
 
+Where accesses were dropped or skipped, the next record kept comes after a
+line
+
+```
+# gap: 2538 dropped, 0 skipped, object select 00010000
+```
+
+that stands exactly where they were, with the object select in force then.
+The gap takes a slot of the ring, so `seq`, the slot's number, jumps by one
+there.
+
+Traces taken before the gap records (ring magic `EFWM`) say `# dropped N
+records, ring full` when the reader noticed the drops, not where they were:
+those happened when the ring filled, at the head, up to a ring's capacity of
+records after that line.
+
 `status` also shows whether `MDBGen` stuck and whether invasive debug is
 allowed (`DBGAUTHSTATUS`). If `stepping` stays on the same PC, the tracer is
 stuck on that access.
@@ -172,8 +198,9 @@ not being read.
 
 Broadcom's own driver (read in bcmdhd 1.579.77.41 for kernel 4.4) loads the
 image the same way for the A7: to `rambase`, reset word to address 0. The
-patch is the same, but `patch_fw.py` only knows the linux-firmware image: for
-a dhd one (`rtecdc.bin`, `fw_bcmdhd.bin`) give `--heap-literal`.
+patch is the same. Besides the linux-firmware image `patch_fw.py` knows the
+`rtecdc.bin` 10.10.122.309 of the Askey RTV1907; for another dhd image
+(`rtecdc.bin`, `fw_bcmdhd.bin`) give `--heap-literal`.
 
 dhd opens the image named by its `firmware_path` parameter at every download;
 a dhd built with `BCMEMBEDIMAGE` carries the image inside and reads no file.
@@ -201,7 +228,7 @@ read from its next download. Removing dhd unhooks it. Needs `CONFIG_KPROBES`
 and `CONFIG_KRETPROBES`.
 
 ```sh
-insmod efw_monitor_dbg.ko ring=0x311e40 d11=0x18001000 dhd=1
+insmod efw_monitor_dbg.ko ring=0x311f20 d11=0x18001000 dhd=1
 cat /sys/kernel/debug/efw_monitor_dbg/trace | nc PC_IP 5000 &
 insmod dhd.ko firmware_path=/tmp/traced.bin
 ```
@@ -255,4 +282,6 @@ make -C src KDIR=/path/to/kernel ARCH=arm CROSS_COMPILE=arm-linux-gnueabi-
 so patching needs no ARM toolchain. If you change `tracer.S`, rebuild both
 with `tracer/build.sh` (`CROSS=` to point at another binutils); `patch_fw.py`
 takes the entry points, the parameter block's layout and the number of
-watchpoints from the offsets file.
+watchpoints from the offsets file. `tracer/emu_test.py` runs the blob's
+handlers under the unicorn emulator (`pip install unicorn`), access by
+access, and checks the ring: records, gaps, skips and waits.

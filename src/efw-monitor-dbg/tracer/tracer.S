@@ -31,8 +31,17 @@
  * whatever the instruction; Thumb-16 and registers past r12 record 0. The host
  * decodes size, direction and the real Rt and Rt2 from the instruction.
  *
- * The ring never overwrites: when head - tail reaches the capacity the record
- * is counted in dropped instead. The host advances tail.
+ * A gap record, PC 0xffffffff, stands where accesses were not recorded since
+ * the record before it:  +4 how many were dropped   +8 how many were skipped
+ * +12 the object select (d11+0x160) as it was then.
+ *
+ * Accesses to the data port of d11's object window (0x164-0x167) are skipped
+ * while bit N of p_skip_sel is set for the select N in d11+0x160 (bits 16-23):
+ * the ucode uploads, whose words the image holds. 0x160 itself is recorded.
+ *
+ * The ring never overwrites. With p_block 0 a record that finds it full is
+ * dropped; otherwise the tracer polls tail up to p_block times, with IRQ and
+ * FIQ masked, before it drops. The host advances tail.
  */
 	.syntax unified
 	.cpu cortex-a7
@@ -45,13 +54,18 @@
 	.equ P_ORIG_PABT,	16
 	.equ P_FW_ENTRY,	20
 	.equ P_WATCH,		24	/* 4 x { DBGWVRn, DBGWCRn }, as the .irp below */
-	.equ S_PC,		56
-	.equ S_ADDR,		60
-	.equ S_INSN,		64
-	.equ S_RT,		68
-	.equ S_RT2,		72
-	.equ S_BP,		76
-	.equ S_IF,		80
+	.equ P_SKIP_SEL,	56
+	.equ P_BLOCK,		60
+	.equ S_PC,		64
+	.equ S_ADDR,		68
+	.equ S_INSN,		72
+	.equ S_RT,		76
+	.equ S_RT2,		80
+	.equ S_BP,		84
+	.equ S_IF,		88
+	.equ S_OBJSEL,		92
+	.equ S_PDROP,		96
+	.equ S_PSKIP,		100
 
 	.equ R_MAGIC,		0
 	.equ R_HEAD,		4
@@ -61,14 +75,22 @@
 	.equ R_STEP,		20
 	.equ R_DSCR,		24
 	.equ R_AUTH,		28
-	.equ R_RECORDS,		32
+	.equ R_SKIPPED,		32
+	.equ R_WAITS,		36
+	.equ R_WAITMAX,		40
+	.equ R_RECORDS,		48
+
+	.equ OBJ_ADDR,		0x160	/* d11's object window: select and address */
+	.equ OBJ_DATA,		0x164	/* its data port, 0x164-0x167 */
+	.equ GAP,		0xffffffff
 
 	.section .start, "ax"
 	.global _start
 _start:
 	.global params, p_ring, p_ring_mask
 	.global p_orig_dabt, p_orig_pabt, p_fw_entry, p_watch, p_watch_end
-params:		.word 0x4d574645	/* 'EFWM'; the patcher fills the rest */
+	.global p_skip_sel, p_block
+params:		.word 0x324d4645	/* 'EFM2'; the patcher fills the rest */
 p_ring:		.word 0			/* ring header, absolute */
 p_ring_mask:	.word 0			/* records - 1 */
 p_orig_dabt:	.word 0			/* firmware's handlers and entry, Thumb bit set */
@@ -76,6 +98,8 @@ p_orig_pabt:	.word 0
 p_fw_entry:	.word 0
 p_watch:	.space 4 * 8		/* DBGWVRn, DBGWCRn; DBGWCRn 0 leaves it unused */
 p_watch_end:
+p_skip_sel:	.word 0			/* object selects whose data port is skipped */
+p_block:	.word 0			/* polls of a full ring before a drop, 0: none */
 		.word 0			/* S_PC   access in flight */
 		.word 0			/* S_ADDR */
 		.word 0			/* S_INSN */
@@ -83,6 +107,9 @@ p_watch_end:
 		.word 0			/* S_RT2 */
 		.word 0			/* S_BP   address the breakpoint is armed on, 0 if none */
 		.word 0			/* S_IF   SPSR I/F bits of the interrupted code */
+		.word 0			/* S_OBJSEL  last value seen at d11+0x160 */
+		.word 0			/* S_PDROP   dropped since the last record */
+		.word 0			/* S_PSKIP   skipped since the last record */
 
 	.align 3
 	.space 128
@@ -104,6 +131,10 @@ tramp:
 	mcr	p14, 0, r0, c1, c0, 4	/* DBGOSLAR: clear the OS Lock */
 	isb
 	str	r0, [r7, #S_BP]
+	str	r0, [r7, #S_PDROP]
+	str	r0, [r7, #S_PSKIP]
+	mvn	r1, #0			/* no select seen yet: none is skipped */
+	str	r1, [r7, #S_OBJSEL]
 	mcr	p14, 0, r0, c0, c0, 5	/* DBGBCR0 off */
 	.irp	i, 0, 1, 2, 3		/* the A7 has four watchpoints */
 	ldr	r0, [r7, #P_WATCH + 8 * \i]
@@ -122,6 +153,9 @@ tramp:
 	str	r0, [r1, #R_TAIL]
 	str	r0, [r1, #R_DROPPED]
 	str	r0, [r1, #R_STEP]
+	str	r0, [r1, #R_SKIPPED]
+	str	r0, [r1, #R_WAITS]
+	str	r0, [r1, #R_WAITMAX]
 	ldr	r0, [r7, #P_RING_MASK]
 	str	r0, [r1, #R_MASK]
 	mrc	p14, 0, r0, c0, c2, 2	/* did MDBGen stick */
@@ -227,6 +261,21 @@ dabt:
 1:	pop	{r0-r12}
 	ldr.w	pc, p_orig_dabt
 
+/* After r10 polls of a full ring: count a wait, and the longest. Inline:
+ * lr holds the aborted code's return address. Clobbers r0. */
+	.macro	waited
+	cmp	r10, #0
+	beq	9f
+	ldr	r0, [r6, #R_WAITS]
+	adds	r0, r0, #1
+	str	r0, [r6, #R_WAITS]
+	ldr	r0, [r6, #R_WAITMAX]
+	cmp	r10, r0
+	it	hi
+	strhi	r10, [r6, #R_WAITMAX]
+9:
+	.endm
+
 /* Vector +0x0c. If this is the breakpoint we armed, the access HAS happened. */
 	.global pabt
 	.type pabt, %function
@@ -257,13 +306,83 @@ pabt:
 	movhi	r8, #0
 
 	ldr	r6, [r7, #P_RING]
+
+	/* Skip the object window's data port while the select is one of
+	 * p_skip_sel's; the select is noted at .Lpabt_done */
+	ldr	r0, [r7, #S_ADDR]
+	ldr	r1, [r7, #P_WATCH]	/* DBGWVR0: d11's base */
+	subs	r0, r0, r1
+	subs	r0, r0, #OBJ_DATA
+	cmp	r0, #3
+	bhi	.Lpabt_record
+	ldr	r0, [r7, #S_OBJSEL]
+	ubfx	r0, r0, #16, #8
+	movs	r1, #1
+	lsls	r1, r1, r0		/* 0 for a select past 31 */
+	ldr	r2, [r7, #P_SKIP_SEL]
+	tst	r1, r2
+	beq	.Lpabt_record
+	ldr	r0, [r7, #S_PSKIP]
+	adds	r0, r0, #1
+	str	r0, [r7, #S_PSKIP]
+	ldr	r0, [r6, #R_SKIPPED]
+	adds	r0, r0, #1
+	str	r0, [r6, #R_SKIPPED]
+	b	.Lpabt_done
+
+	/* r5: the slots needed, one more for a gap record before this one */
+.Lpabt_record:
+	ldr	r0, [r7, #S_PDROP]
+	ldr	r1, [r7, #S_PSKIP]
+	orrs	r0, r0, r1
+	ite	eq
+	moveq	r5, #1
+	movne	r5, #2
+	ldr	r3, [r7, #P_RING_MASK]
+	adds	r3, r3, #1		/* capacity */
+	ldr	r9, [r7, #P_BLOCK]
+	mov	r10, #0			/* polls */
+.Lpabt_room:
 	ldr	r1, [r6, #R_HEAD]
 	ldr	r2, [r6, #R_TAIL]
-	ldr	r3, [r7, #P_RING_MASK]
 	subs	r2, r1, r2
-	cmp	r2, r3
-	bgt	.Lpabt_full		/* head - tail > records - 1 */
-	and	r2, r1, r3
+	subs	r2, r3, r2		/* free slots */
+	cmp	r2, r5
+	bge	.Lpabt_fits
+	cmp	r10, r9
+	bhs	.Lpabt_full
+	add	r10, r10, #1
+	b	.Lpabt_room
+
+.Lpabt_full:
+	waited
+	ldr	r0, [r7, #S_PDROP]
+	adds	r0, r0, #1
+	str	r0, [r7, #S_PDROP]
+	ldr	r0, [r6, #R_DROPPED]
+	adds	r0, r0, #1
+	str	r0, [r6, #R_DROPPED]
+	b	.Lpabt_done
+
+.Lpabt_fits:
+	waited
+	ldr	r3, [r7, #P_RING_MASK]
+	cmp	r5, #2
+	bne	2f
+	and	r2, r1, r3		/* the gap record */
+	add	r2, r2, r2, lsl #2
+	add	r2, r6, r2, lsl #2
+	add	r2, r2, #R_RECORDS
+	mvn	r0, #0			/* GAP */
+	ldr	r9, [r7, #S_PDROP]
+	ldr	r10, [r7, #S_PSKIP]
+	ldr	r11, [r7, #S_OBJSEL]
+	mov	r12, #0
+	stm	r2, {r0, r9, r10, r11, r12}
+	str	r12, [r7, #S_PDROP]
+	str	r12, [r7, #S_PSKIP]
+	adds	r1, r1, #1
+2:	and	r2, r1, r3
 	add	r2, r2, r2, lsl #2	/* 20-byte records */
 	add	r2, r6, r2, lsl #2
 	add	r2, r2, #R_RECORDS
@@ -273,13 +392,15 @@ pabt:
 	stm	r2, {r0, r3, r4, r5, r8}
 	dsb
 	adds	r1, r1, #1
-	str	r1, [r6, #R_HEAD]
-	b	.Lpabt_done
-.Lpabt_full:
-	ldr	r1, [r6, #R_DROPPED]
-	adds	r1, r1, #1
-	str	r1, [r6, #R_DROPPED]
+	str	r1, [r6, #R_HEAD]	/* both records at once */
+
 .Lpabt_done:
+	ldr	r0, [r7, #S_ADDR]	/* the select, once a gap before it has it */
+	ldr	r1, [r7, #P_WATCH]
+	subs	r0, r0, r1
+	cmp	r0, #OBJ_ADDR
+	it	eq
+	streq	r4, [r7, #S_OBJSEL]
 	movs	r0, #0
 	str	r0, [r6, #R_STEP]
 	str	r0, [r7, #S_BP]
