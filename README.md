@@ -172,7 +172,10 @@ Under `device/`, each with its README:
   channel), `capture_hot_init.sh` (`{chanspec; up; wait; down}`, split with
   `--on chanspec`), `capture_profiles.sh` (the shared channel lists, copied next
   to them; `<bw>`, `<bw>dfs`, `<bw>meteo`), `capture_cold_tg789vac.sh` (see
-  `router-data/tg789vac-v2/README.md` in b43-ac-wip).
+  `router-data/tg789vac-v2/README.md` in b43-ac-wip), `capture_efw_ap.sh`
+  (a dhd radio brought up as an AP over the profiles' chanspecs, DFS
+  included, while `efw-monitor-dbg` traces its firmware, waiting for the ring
+  to drain after each `wl` command).
 
 ## Checks on C sources
 
