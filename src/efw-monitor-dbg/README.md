@@ -269,12 +269,18 @@ bcm53xx/generic as `package/kernel/efw-monitor-dbg` and
 `package/kernel/efw-common`, then `make package/efw-monitor-dbg/compile V=s`,
 and install the resulting `kmod-efw-monitor-dbg` package on the router.
 
-Elsewhere, e.g. a vendor kernel 4.4, build out of tree against the configured
-tree of the kernel the device runs (4.4 or later):
+Elsewhere, build out of tree against the configured tree of the kernel the
+device runs (3.4 or later):
 
 ```sh
 make -C src KDIR=/path/to/kernel ARCH=arm CROSS_COMPILE=arm-linux-gnueabi-
 ```
+
+A Broadcom BSP kernel (4.16L05: `kernel/linux-3.4rt`) also wants `BCM_KF=y`
+and the BSP's `BRCMDRIVERS_DIR` on every make, `modules_prepare` included.
+With a gcc newer than the kernel knows, copy `include/linux/compiler-gcc4.h`
+to `compiler-gcc<major>.h` in the kernel tree and pass
+`KCFLAGS="-fno-pie -fno-PIE"`.
 
 `tracer/tracer.bin` and `tracer/tracer.offsets` are pre-built and committed,
 so patching needs no ARM toolchain. If you change `tracer.S`, rebuild both
