@@ -73,6 +73,7 @@ RE_CS = re.compile(r"\bCHANSPEC\b.*?\bch=(\d+)\s+bw=(\S+)\s+band=(\S+)")
 # armed is enough.
 RE_SHM = re.compile(r"OBJ\.WR\s+addr=0x0*a0\s+val=0x0*([0-9a-f]+)")
 RE_CSSHM = re.compile(r"CS\.SHM\b.*\braw=0x0*([0-9a-f]+)")
+RE_SEL = re.compile(r"\bsel=0x([0-9a-fA-F]+)")
 BW_CS = {0x1000: 20, 0x1800: 40, 0x2000: 80, 0x2800: 160}
 CENTER = {20: 0, 40: 2, 80: 6, 160: 14}
 
@@ -87,6 +88,14 @@ def chanspec_of(line):
     m = RE_SHM.search(line) or RE_CSSHM.search(line)
     if not m:
         return None
+    # A select the decoder names other than shared memory's (1): not the
+    # chanspec. wl-diag prints the space or its OBJADDR bits, and 0 when the
+    # build's accessor does not carry it.
+    sel = RE_SEL.search(line)
+    if m.re is RE_SHM and sel:
+        v = int(sel.group(1), 16)
+        if (v >> 16 if v > 0xff else v) not in (0, 1):
+            return None
     cs = int(m.group(1), 16)
     bw = BW_CS.get(cs & 0x3800)
     if bw is None:
