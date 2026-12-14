@@ -22,6 +22,7 @@
 #define EROM_MAX_WORDS	1024
 #define MAX_CORES	64
 #define CORE_MAX	0x10000u
+#define BUS_RUN_MAX	64
 
 #define MFG_ARM		0x43b
 #define MFG_BRCM	0x4bf
@@ -81,25 +82,50 @@ static void note(const char *fmt, ...)
 	putchar('\n');
 }
 
+/* A word, or ???????? for a read the chip answered with an error. */
+static void word(int r, uint32_t v)
+{
+	if (r == BP_EBUS)
+		printf(" ????????");
+	else
+		printf(" %08x", v);
+}
+
 /* "== name base len", then "addr: w0 .. w7"; stops at the first word the
- * window cannot reach. */
+ * window cannot reach, or after BUS_RUN_MAX errors in a row. */
 static int dump(const char *name, uint32_t base, uint32_t len)
 {
-	uint32_t off, v;
+	uint32_t off, v = 0, nbus = 0, run = 0;
+	int r;
 
 	printf("== %s 0x%08x %#x\n", name, base, len);
 	for (off = 0; off < len; off += 4) {
 		if (off % 32 == 0)
 			printf("%08x:", base + off);
-		if (bp_rd(base + off, &v) < 0) {
+		r = bp_rd(base + off, &v);
+		if (r == BP_EWIN) {
 			printf("\n");
 			note("error: the window does not reach 0x%08x", base + off);
 			return -1;
 		}
-		printf(" %08x", v);
+		word(r, v);
 		if (off % 32 == 28 || off + 4 == len)
 			printf("\n");
+		if (r != BP_EBUS) {
+			run = 0;
+			continue;
+		}
+		nbus++;
+		if (++run == BUS_RUN_MAX && off + 4 < len) {
+			if (off % 32 != 28)
+				printf("\n");
+			note("error: %u reads in a row answered with an error, "
+			     "%s left at 0x%08x", run, name, base + off + 4);
+			break;
+		}
 	}
+	if (nbus)
+		note("%u words of %s answered with an error", nbus, name);
 	return 0;
 }
 
@@ -157,15 +183,17 @@ static int read_erom(void)
 	uint32_t ptr, w;
 	int n = 0;
 
-	if (bp_rd(CC_BASE + CC_EROMPTR, &ptr) < 0) {
+	if (bp_rd(CC_BASE + CC_EROMPTR, &ptr)) {
 		note("error: no ChipCommon");
 		return -1;
 	}
 	ptr &= ~0xfffu;
 	note("erom pointer 0x%08x", ptr);
 	while (n < EROM_MAX_WORDS) {
-		if (bp_rd(ptr + n * 4, &w) < 0)
+		if (bp_rd(ptr + n * 4, &w)) {
+			note("error: the EROM read stops at word %d", n);
 			break;
+		}
 		erom_words[n++] = w;
 		if ((w & 0xe) == 0xe)
 			break;
@@ -227,9 +255,12 @@ static bool core_up(const struct erom_core *c, bool *has_wrap)
 		if (c->kind[j] != KIND_SWRAP && c->kind[j] != KIND_MWRAP)
 			continue;
 		*has_wrap = true;
-		if (bp_rd(c->addr[j] + DMP_IOCTL, &ioctl) < 0 ||
-		    bp_rd(c->addr[j] + DMP_RESETCTRL, &rst) < 0)
+		if (bp_rd(c->addr[j] + DMP_IOCTL, &ioctl) ||
+		    bp_rd(c->addr[j] + DMP_RESETCTRL, &rst)) {
+			note("state %#05x %s 0x%08x unreadable", c->id,
+			     kind_name(c->kind[j]), c->addr[j]);
 			return false;
+		}
 		note("state %#05x %s 0x%08x ioctrl 0x%08x resetctrl 0x%08x",
 		     c->id, kind_name(c->kind[j]), c->addr[j], ioctl, rst);
 		if ((ioctl & (IOCTL_FGC | IOCTL_CLK)) != IOCTL_CLK ||
@@ -262,22 +293,27 @@ static void dump_wrappers(bool full)
 static void dump_pmu_tables(uint32_t base)
 {
 	for (size_t t = 0; t < sizeof(pmu_tables) / sizeof(pmu_tables[0]); t++) {
-		uint32_t sel0, a, b = 0;
+		uint32_t sel0, v = 0;
+		int r;
 
-		if (bp_rd(base + pmu_tables[t].sel, &sel0) < 0)
-			return;
+		if (bp_rd(base + pmu_tables[t].sel, &sel0)) {
+			note("skipped %s: its selector is unreadable",
+			     pmu_tables[t].name);
+			continue;
+		}
 		printf("== %s 0x%08x %#x\n", pmu_tables[t].name,
 		       base + pmu_tables[t].sel, PMU_TABLE_LEN);
 		for (uint32_t i = 0; i < PMU_TABLE_LEN; i++) {
-			if (bp_wr(base + pmu_tables[t].sel, i) < 0 ||
-			    bp_rd(base + pmu_tables[t].data, &a) < 0 ||
-			    (pmu_tables[t].data2 &&
-			     bp_rd(base + pmu_tables[t].data2, &b) < 0))
+			if (bp_wr(base + pmu_tables[t].sel, i))
 				break;
-			if (pmu_tables[t].data2)
-				printf("%02x: %08x %08x\n", i, a, b);
-			else
-				printf("%02x: %08x\n", i, a);
+			printf("%02x:", i);
+			r = bp_rd(base + pmu_tables[t].data, &v);
+			word(r, v);
+			if (pmu_tables[t].data2) {
+				r = bp_rd(base + pmu_tables[t].data2, &v);
+				word(r, v);
+			}
+			printf("\n");
 		}
 		bp_wr(base + pmu_tables[t].sel, sel0);
 	}
@@ -361,11 +397,15 @@ static void dump_mem(void)
 
 static void dump_bar0(void)
 {
+	uint32_t v = 0;
+	int r;
+
 	printf("== bar0 0x%08x %#x\n", 0x2000, BP_BAR0_SIZE - 0x2000);
 	for (uint32_t off = 0x2000; off < BP_BAR0_SIZE; off += 4) {
 		if (off % 32 == 0)
 			printf("%08x:", off);
-		printf(" %08x", bp_bar0(off));
+		r = bp_bar0(off, &v);
+		word(r, v);
 		if (off % 32 == 28)
 			printf("\n");
 	}

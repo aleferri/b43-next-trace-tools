@@ -12,6 +12,9 @@
 #define BP_BAR0_SIZE	0x8000u
 #define BP_WIN_SIZE	0x1000u
 
+#define BP_EWIN		-1	/* the window does not move there */
+#define BP_EBUS		-2	/* the chip answered the read with an error */
+
 /* Open the PCI function BDF (0000:01:00.0); 0, or -1 with a message. */
 int bp_open(const char *bdf);
 /* Point the window back where it was and let go of the function. */
@@ -22,10 +25,10 @@ int bp_cfg(uint8_t *buf, int max);
 /* sysfs' resource file, the BARs' ranges, one per line. */
 int bp_resources(char *buf, int max);
 
-/* A backplane word; -1 if the window does not move there. */
+/* A backplane word: 0, BP_EWIN or BP_EBUS. */
 int bp_rd(uint32_t addr, uint32_t *val);
 int bp_wr(uint32_t addr, uint32_t val);
-/* A BAR0 word at off, wherever the window points. */
-uint32_t bp_bar0(uint32_t off);
+/* A BAR0 word at off, wherever the window points: 0 or BP_EBUS. */
+int bp_bar0(uint32_t off, uint32_t *val);
 
 #endif

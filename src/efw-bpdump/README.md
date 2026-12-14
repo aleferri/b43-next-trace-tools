@@ -77,5 +77,10 @@ PMU's resource, chip control, regulator control and PLL control tables
 # end
 ```
 
-The words are the chip's, little-endian values as read. A section cut
-short ends with `# error`. `# end` is the last line of a complete run.
+The words are the chip's, little-endian values as read. `????????` is a
+word the chip answered with an error: an external abort, SIGBUS, which
+the tool survives; the kernel logs each one (`Unhandled fault: external
+abort on non-linefetch`). A 4366 that dhd has let go (FASTGate, dhd
+removed) answers so from ChipCommon 0x10, the OTP's first register. After 64 in a row the section is left, with a
+`# error` line; each section with any says how many. `# end` is the last
+line of a complete run.

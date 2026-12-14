@@ -3,11 +3,18 @@
  * bp.h through sysfs: the window register written in the function's config
  * file, BAR0 mapped from resource0. The window moves as efw_bp.c moves it
  * (the readback must match); its first position is put back on close.
+ *
+ * A read the chip answers with an error (a register whose block is off,
+ * like ChipCommon's OTP on a 4366 that dhd has let go) is an external
+ * abort, which comes back as SIGBUS on the load: the word is lost, the
+ * read returns BP_EBUS.
  */
 
 #include <endian.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <setjmp.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
@@ -25,6 +32,29 @@ static struct {
 	uint32_t win, win0;
 	bool win_ok, have_win0;
 } bp = { .cfg = -1 };
+
+static sigjmp_buf bus_jmp;
+static volatile sig_atomic_t bus_armed;
+
+static void on_sigbus(int sig)
+{
+	if (bus_armed)
+		siglongjmp(bus_jmp, 1);
+	signal(sig, SIG_DFL);
+	raise(sig);
+}
+
+static int guarded(volatile uint32_t *p, uint32_t *val)
+{
+	if (sigsetjmp(bus_jmp, 0)) {
+		bus_armed = 0;
+		return BP_EBUS;
+	}
+	bus_armed = 1;
+	*val = le32toh(*p);
+	bus_armed = 0;
+	return 0;
+}
 
 static int cfg32(uint32_t off, uint32_t *val)
 {
@@ -76,6 +106,7 @@ static int sysfs_get(const char *name, char *buf, int max)
 
 int bp_open(const char *bdf)
 {
+	struct sigaction sa = { .sa_handler = on_sigbus, .sa_flags = SA_NODEFER };
 	char path[PATH_MAX + 16], en[8];
 	struct stat st;
 	void *map;
@@ -115,6 +146,7 @@ int bp_open(const char *bdf)
 		return -1;
 	}
 	bp.bar0 = map;
+	sigaction(SIGBUS, &sa, NULL);
 	return 0;
 }
 
@@ -153,20 +185,19 @@ static int win_point(uint32_t addr)
 int bp_rd(uint32_t addr, uint32_t *val)
 {
 	if (win_point(addr))
-		return -1;
-	*val = le32toh(bp.bar0[(addr & (BP_WIN_SIZE - 1)) >> 2]);
-	return 0;
+		return BP_EWIN;
+	return guarded(&bp.bar0[(addr & (BP_WIN_SIZE - 1)) >> 2], val);
 }
 
 int bp_wr(uint32_t addr, uint32_t val)
 {
 	if (win_point(addr))
-		return -1;
+		return BP_EWIN;
 	bp.bar0[(addr & (BP_WIN_SIZE - 1)) >> 2] = htole32(val);
 	return 0;
 }
 
-uint32_t bp_bar0(uint32_t off)
+int bp_bar0(uint32_t off, uint32_t *val)
 {
-	return le32toh(bp.bar0[off >> 2]);
+	return guarded(&bp.bar0[off >> 2], val);
 }
