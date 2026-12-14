@@ -24,6 +24,7 @@ struct erom_core {
 	u32 mfg;
 	u32 rev;
 	u32 addr[8];		/* region base */
+	u32 addrhi[8];		/* its high 32 bits, 0 for a 32-bit base */
 	u32 size[8];		/* region size in bytes */
 	u8  kind[8];		/* 0 slave, 1 bridge, 2 swrap, 3 mwrap */
 	unsigned naddr;
