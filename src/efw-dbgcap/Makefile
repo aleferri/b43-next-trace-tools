@@ -10,7 +10,7 @@ include $(INCLUDE_DIR)/package.mk
 define KernelPackage/efw-dbgcap
   SUBMENU:=Other modules
   TITLE:=Broadcom CA7 debug-capability probe loader
-  DEPENDS:=@PCI_SUPPORT @TARGET_bcm53xx
+  DEPENDS:=@PCI_SUPPORT @(TARGET_bcm53xx||TARGET_bcm4908)
   FILES:=$(PKG_BUILD_DIR)/efw_dbgcap.ko
 endef
 
