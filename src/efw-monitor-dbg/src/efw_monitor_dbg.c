@@ -66,7 +66,8 @@
 #define MAX_RECORDS	(1u << 20)
 #define GAP_PC		0xffffffffu	/* a gap record: dropped, skipped, select */
 
-#define BATCH		1024
+#define BATCH		1024	/* records per read() */
+#define CHUNK		64	/* per hold of the chip: with dhd, interrupts are off */
 #define LINE_MAX	96
 
 static u32 ring;
@@ -102,7 +103,7 @@ struct tracer {
 	spinlock_t gate;	/* dhd: held across BAR2 accesses, and by the hooks */
 	unsigned long gate_flags;
 	bool running;		/* dhd: firmware downloaded, chip not reset since */
-	__le32 raw[BATCH][REC_WORDS];
+	__le32 raw[CHUNK][REC_WORDS];
 	char buf[BATCH * LINE_MAX];
 };
 
@@ -577,11 +578,20 @@ static int format_rec(char *buf, u32 seq, const __le32 *raw)
 
 /* --- The ring ------------------------------------------------------------ */
 
-/* Format into t->buf what fits in @room bytes; 0 if there is nothing yet. */
-static size_t drain(size_t room)
+/* @n records from slot @first on, by words: memcpy_fromio may read bytes. */
+static void read_recs(__le32 (*dst)[REC_WORDS], u32 first, u32 n)
 {
-	u32 head, tail = 0, n = 0, first, k, i;
-	size_t len = 0;
+	u32 i, w;
+
+	for (i = 0; i < n; i++, first = (first + 1) & (t->nrec - 1))
+		for (w = 0; w < REC_WORDS; w++)
+			dst[i][w] = cpu_to_le32(ioread32(t->recs + first * REC_BYTES + w * 4));
+}
+
+/* Up to CHUNK records, formatted at t->buf + *len within @room; how many. */
+static u32 drain_chunk(size_t room, size_t *len)
+{
+	u32 head, tail = 0, n = 0, i;
 
 	if (chip_get())
 		return 0;
@@ -593,21 +603,18 @@ static size_t drain(size_t room)
 	tail = ioread32(t->hdr + R_TAIL);
 
 	if (t->tail_known && tail != t->tail_seen)
-		len += scnprintf(t->buf + len, LINE_MAX,
-				 "# ring restarted: the firmware was reloaded\n");
+		*len += scnprintf(t->buf + *len, LINE_MAX,
+				  "# ring restarted: the firmware was reloaded\n");
 	if ((s32)(head - tail) < 0 || head - tail > t->nrec) {
 		/* A tail written across a firmware reload. */
-		len += scnprintf(t->buf + len, LINE_MAX,
-				 "# ring reset: head %u tail %u\n", head, tail);
+		*len += scnprintf(t->buf + *len, LINE_MAX,
+				  "# ring reset: head %u tail %u\n", head, tail);
 		tail = head > t->nrec ? head - t->nrec : 0;
 		iowrite32(tail, t->hdr + R_TAIL);
 	}
 
-	n = min3(head - tail, (u32)BATCH, (u32)((room - len) / LINE_MAX));
-	first = tail & (t->nrec - 1);
-	k = min(n, t->nrec - first);
-	memcpy_fromio(t->raw, t->recs + first * REC_BYTES, k * REC_BYTES);
-	memcpy_fromio(t->raw[k], t->recs, (n - k) * REC_BYTES);
+	n = min3(head - tail, (u32)CHUNK, (u32)((room - *len) / LINE_MAX));
+	read_recs(t->raw, tail & (t->nrec - 1), n);
 	if (n)
 		iowrite32(tail + n, t->hdr + R_TAIL);
 	t->tail_seen = tail + n;
@@ -615,7 +622,17 @@ static size_t drain(size_t room)
 out:
 	chip_put();
 	for (i = 0; i < n; i++)
-		len += format_rec(t->buf + len, tail + i, t->raw[i]);
+		*len += format_rec(t->buf + *len, tail + i, t->raw[i]);
+	return n;
+}
+
+/* Format into t->buf what fits in @room bytes; 0 if there is nothing yet. */
+static size_t drain(size_t room)
+{
+	size_t len = 0;
+
+	while (drain_chunk(room, &len) == CHUNK && room - len >= 3 * LINE_MAX)
+		;
 	return len;
 }
 
