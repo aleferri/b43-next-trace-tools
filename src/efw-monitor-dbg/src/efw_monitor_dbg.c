@@ -12,11 +12,11 @@
  *
  * BAR2 is touched only while the chip can answer. brcmfmac resets it only in
  * probe and remove, which hold the device lock: BAR2 is read with that lock
- * held and the driver bound. dhd (dhd=1) also resets the chip and powers it off
- * and on outside that lock. Kprobes on the functions it does that through close
- * a gate before the reset starts, and a kretprobe opens it once the firmware
- * download has started the ARM. The gate is a spinlock held across every BAR2
- * access, so no reset starts in the middle of one.
+ * held and the driver bound. dhd (dhd=1) also resets the chip and may power it
+ * off outside that lock. The functions it does that through are hooked as its
+ * module loads: they close a gate before the reset starts, and the firmware
+ * download opens it once it has started the ARM. The gate is a spinlock held
+ * across every BAR2 access, so no reset starts in the middle of one.
  *
  *   insmod efw_monitor_dbg ring=0x311f20 d11=0x18001000   (patch_fw.py prints it)
  *   cat /sys/kernel/debug/efw_monitor_dbg/trace | nc PC_IP 5000 &
@@ -38,7 +38,8 @@
 #include <linux/vmalloc.h>
 #include <linux/mutex.h>
 #include <linux/spinlock.h>
-#include <linux/kprobes.h>
+#include <linux/kallsyms.h>
+#include <asm/cacheflush.h>
 
 #include "efw_compat.h"
 #include "efw_pci.h"
@@ -86,7 +87,7 @@ MODULE_PARM_DESC(poll_ms, "how often a blocked read looks at the ring (default 2
 
 static bool dhd;
 module_param(dhd, bool, 0444);
-MODULE_PARM_DESC(dhd, "the driver is dhd: read BAR2 only from a firmware download to the next chip reset, seen with kprobes");
+MODULE_PARM_DESC(dhd, "the driver is dhd, loaded after this module: read BAR2 only from a firmware download to the next chip reset");
 
 struct tracer {
 	struct pci_dev *pdev;
@@ -110,104 +111,226 @@ static struct tracer *t;
 /* --- dhd ------------------------------------------------------------------ */
 
 /*
- * dhd calls one of these before every chip watchdog, SYS_MEM reset, power off
- * and remove; with DONGLE_ENABLE_ISOLATION there is no watchdog, and power off
- * goes through dhdpcie_free_irq, or dhd_bus_release_dongle without an IRQ.
- * All but dhd_bus_release_dongle are called from a file other than their own,
- * so without LTO they are never inlined into their caller.
+ * dhd's module is hooked as it loads, before any of its code has run: the
+ * first instruction of each function below becomes a branch to a trampoline,
+ * which closes the gate, runs that instruction and goes on into the function.
+ * dhd_bus_download_firmware's also opens the gate when it returns success,
+ * with the ARM running the new image. The resets themselves are hooked
+ * (pcie_watchdog_reset, si_core_*), and so are the release paths, which cover
+ * a power off without a watchdog. A name also matches its GCC clones
+ * (.constprop.N, .isra.N).
  */
-static const char * const dhd_resets[] = {
+static const char * const dhd_hooks[] = {
+	"dhd_bus_download_firmware",	/* first: also opens the gate */
 	"pcie_watchdog_reset",
-	"dhd_bus_download_firmware",
+	"si_core_reset",		/* SYS_MEM and ARM, in the download */
+	"si_core_disable",
 	"dhdpcie_free_irq",
-	"dhd_bus_release_dongle",
 	"dhdpcie_bus_release",
+	"dhd_bus_release_dongle",
+	"dhdpcie_bus_release_dongle",
+};
+#define DHD_REQUIRED	3	/* the first three */
+
+static struct module *dhd_mod;	/* hooked */
+static int closed_by = -1;	/* the hook that last closed the gate */
+
+/*
+ * The patch needs ARM state, writable module memory and the module layout
+ * before 4.5 (module_core). Elsewhere dhd=1 is refused.
+ */
+#if defined(CONFIG_ARM) && !defined(CONFIG_THUMB2_KERNEL) && \
+	!defined(CONFIG_DEBUG_SET_MODULE_RONX) && defined(CONFIG_KALLSYMS) && \
+	LINUX_VERSION_CODE < KERNEL_VERSION(4, 5, 0)
+
+/*
+ * One trampoline per hooked function, run from module memory, writable and
+ * executable here. Word 5 goes straight on into the function, or for the
+ * download calls it and passes its result to dhd_started.
+ */
+enum {
+	T_HOOK = 1, T_GO = 5, T_FIRST = 13, T_BACK = 15, T_RESET = 16,
+	T_STARTED = 17, T_WORDS = 18
 };
 
-static struct kprobe reset_kp[ARRAY_SIZE(dhd_resets)];
-static struct kretprobe started_krp;
-static bool hooked;
-static DEFINE_MUTEX(hooks_lock);	/* the three above */
+static const u32 tramp_tmpl[T_WORDS] = {
+	0xe92d500f,	/*  0 push {r0-r3, ip, lr} */
+	0xe3a00000,	/*  1 mov r0, #hook */
+	0xe59fc030,	/*  2 ldr ip, [pc, #48]: dhd_reset */
+	0xe12fff3c,	/*  3 blx ip */
+	0xe8bd500f,	/*  4 pop {r0-r3, ip, lr} */
+	0xea000006,	/*  5 b 13, or for the download: push {r4, lr} */
+	0xeb000005,	/*  6 bl 13 */
+	0xe92d0003,	/*  7 push {r0, r1} */
+	0xe59fc01c,	/*  8 ldr ip, [pc, #28]: dhd_started */
+	0xe12fff3c,	/*  9 blx ip */
+	0xe8bd0003,	/* 10 pop {r0, r1} */
+	0xe8bd8010,	/* 11 pop {r4, pc} */
+	0,
+	0,		/* 13 the function's first instruction */
+	0xe51ff004,	/* 14 ldr pc, [pc, #-4] */
+	0,		/* 15 the function + 4 */
+	0,		/* 16 dhd_reset */
+	0,		/* 17 dhd_started */
+};
 
-static void set_running(bool on)
+#define MAX_PATCH	(2 * ARRAY_SIZE(dhd_hooks))
+
+static u32 tramp[MAX_PATCH][T_WORDS] __aligned(8);
+static DEFINE_MUTEX(hooks_lock);	/* dhd_mod */
+
+/* From the trampolines, in dhd's context. */
+static void dhd_reset(int hook)
 {
 	unsigned long flags;
 
 	spin_lock_irqsave(&t->gate, flags);
-	t->running = on;
+	t->running = false;
+	closed_by = hook;
 	spin_unlock_irqrestore(&t->gate, flags);
 }
 
-static int dhd_reset(struct kprobe *kp, struct pt_regs *regs)
+static void dhd_started(int ret)
 {
-	set_running(false);
-	return 0;
+	unsigned long flags;
+
+	if (ret < 0)
+		return;
+	spin_lock_irqsave(&t->gate, flags);
+	t->running = true;
+	spin_unlock_irqrestore(&t->gate, flags);
 }
 
-/* dhd_bus_download_firmware returns once the ARM runs the new image. */
-static int dhd_started(struct kretprobe_instance *ri, struct pt_regs *regs)
-{
-	if ((int)regs_return_value(regs) >= 0)
-		set_running(true);
-	return 0;
-}
+/* The functions of a module's text to hook: a name of dhd_hooks or a clone. */
+struct dhd_scan {
+	const struct module *mod;
+	unsigned long fn[MAX_PATCH];
+	u8 hook[MAX_PATCH];
+	unsigned int n;
+	bool full;
+};
 
-/* Hook dhd if its functions are loaded; with hooks_lock held. */
-static void dhd_hook(void)
+static int dhd_scan_sym(void *data, const char *s, struct module *mod, unsigned long a)
 {
-	unsigned int i;
-	int rc;
+	struct dhd_scan *d = data;
+	unsigned long text = (unsigned long)d->mod->module_core;
+	unsigned int i, j;
+	size_t len;
 
-	for (i = 0; i < ARRAY_SIZE(dhd_resets); i++) {
-		memset(&reset_kp[i], 0, sizeof(reset_kp[i]));
-		reset_kp[i].symbol_name = dhd_resets[i];
-		reset_kp[i].pre_handler = dhd_reset;
-		rc = register_kprobe(&reset_kp[i]);
-		if (rc)
-			goto undo;
+	if (mod != d->mod || a < text || a >= text + d->mod->core_text_size)
+		return 0;
+	for (i = 0; i < ARRAY_SIZE(dhd_hooks); i++) {
+		len = strlen(dhd_hooks[i]);
+		if (!strncmp(s, dhd_hooks[i], len) && (!s[len] || s[len] == '.'))
+			break;
 	}
-	memset(&started_krp, 0, sizeof(started_krp));
-	started_krp.kp.symbol_name = "dhd_bus_download_firmware";
-	started_krp.handler = dhd_started;
-	started_krp.maxactive = 4;
-	rc = register_kretprobe(&started_krp);
-	if (rc)
-		goto undo;
-	hooked = true;
-	pr_info(DRV ": dhd hooked\n");
-	return;
-
-undo:
-	if (i)
-		pr_err(DRV ": %s: cannot hook it (%d), BAR2 is not read\n",
-		       i < ARRAY_SIZE(dhd_resets) ? dhd_resets[i] : "dhd_bus_download_firmware",
-		       rc);
-	while (i--)
-		unregister_kprobe(&reset_kp[i]);
+	if (i == ARRAY_SIZE(dhd_hooks))
+		return 0;
+	for (j = 0; j < d->n; j++)
+		if (d->fn[j] == a)
+			return 0;
+	if (d->n == MAX_PATCH) {
+		d->full = true;
+		return 1;
+	}
+	d->fn[d->n] = a;
+	d->hook[d->n++] = i;
+	return 0;
 }
 
-static void dhd_unhook(void)
+/* Runs as well from the trampoline: push without pc, ldr imm without pc. */
+static bool movable(u32 w)
 {
-	unsigned int i;
-
-	set_running(false);
-	unregister_kretprobe(&started_krp);
-	for (i = 0; i < ARRAY_SIZE(dhd_resets); i++)
-		unregister_kprobe(&reset_kp[i]);
-	hooked = false;
+	if ((w & 0xffff8000) == 0xe92d0000)
+		return true;
+	return (w & 0xff700000) == 0xe5100000 &&
+	       ((w >> 16) & 15) != 15 && ((w >> 12) & 15) != 15;
 }
 
-/* dhd as a module: hooked as it comes, before its init downloads anything. */
+/* b @to, at @from; 0 if out of range. */
+static u32 arm_b(unsigned long from, const void *to)
+{
+	long off = (long)((unsigned long)to - from - 8);
+
+	if (off < -(1L << 25) || off >= (1L << 25))
+		return 0;
+	return 0xea000000 | ((off >> 2) & 0x00ffffff);
+}
+
+/* Hook @mod if it is dhd: as it comes, so none of its code runs yet. */
+static void dhd_patch(struct module *mod)
+{
+	struct dhd_scan *d;
+	unsigned int i, j;
+
+	d = kzalloc(sizeof(*d), GFP_KERNEL);
+	if (!d)
+		return;
+	d->mod = mod;
+	mutex_lock(&module_mutex);
+	kallsyms_on_each_symbol(dhd_scan_sym, d);
+	mutex_unlock(&module_mutex);
+
+	for (i = 0; i < DHD_REQUIRED; i++) {
+		for (j = 0; j < d->n && d->hook[j] != i; j++)
+			;
+		if (j == d->n) {
+			if (i)
+				pr_err(DRV ": %s: no %s, not hooked: BAR2 is not read\n",
+				       mod->name, dhd_hooks[i]);
+			goto out;
+		}
+	}
+	if (d->full) {
+		pr_err(DRV ": %s: more than %zu functions to hook, not hooked\n",
+		       mod->name, MAX_PATCH);
+		goto out;
+	}
+	for (j = 0; j < d->n; j++) {
+		u32 first = *(u32 *)d->fn[j];
+
+		if (!movable(first) || !arm_b(d->fn[j], tramp[j])) {
+			pr_err(DRV ": %s: %s at %p starts with %08x%s, not hooked: BAR2 is not read\n",
+			       mod->name, dhd_hooks[d->hook[j]], (void *)d->fn[j], first,
+			       movable(first) ? ", out of branch range" : "");
+			goto out;
+		}
+	}
+
+	for (j = 0; j < d->n; j++) {
+		memcpy(tramp[j], tramp_tmpl, sizeof(tramp_tmpl));
+		tramp[j][T_HOOK] |= d->hook[j];
+		if (d->hook[j] == 0)
+			tramp[j][T_GO] = 0xe92d4010;	/* push {r4, lr} */
+		tramp[j][T_FIRST] = *(u32 *)d->fn[j];
+		tramp[j][T_BACK] = d->fn[j] + 4;
+		tramp[j][T_RESET] = (unsigned long)dhd_reset;
+		tramp[j][T_STARTED] = (unsigned long)dhd_started;
+		flush_icache_range((unsigned long)tramp[j], (unsigned long)(tramp[j] + T_WORDS));
+	}
+	for (j = 0; j < d->n; j++) {
+		*(u32 *)d->fn[j] = arm_b(d->fn[j], tramp[j]);
+		flush_icache_range(d->fn[j], d->fn[j] + 4);
+	}
+	__module_get(THIS_MODULE);	/* dhd runs our trampolines */
+	dhd_mod = mod;
+	pr_info(DRV ": %s hooked, %u functions\n", mod->name, d->n);
+out:
+	kfree(d);
+}
+
 static int dhd_module_event(struct notifier_block *nb, unsigned long ev, void *data)
 {
 	struct module *mod = data;
 
 	mutex_lock(&hooks_lock);
-	if (ev == MODULE_STATE_COMING && !hooked)
-		dhd_hook();
-	else if (ev == MODULE_STATE_GOING && hooked &&
-		 within_module((unsigned long)reset_kp[0].addr, mod))
-		dhd_unhook();
+	if (ev == MODULE_STATE_COMING && !dhd_mod) {
+		dhd_patch(mod);
+	} else if (ev == MODULE_STATE_GOING && mod == dhd_mod) {
+		dhd_reset(-1);
+		dhd_mod = NULL;
+		module_put(THIS_MODULE);
+	}
 	mutex_unlock(&hooks_lock);
 	return NOTIFY_DONE;
 }
@@ -215,6 +338,30 @@ static int dhd_module_event(struct notifier_block *nb, unsigned long ev, void *d
 static struct notifier_block dhd_nb = {
 	.notifier_call = dhd_module_event,
 };
+
+static int dhd_hook_init(void)
+{
+	return register_module_notifier(&dhd_nb);
+}
+
+static void dhd_hook_exit(void)
+{
+	unregister_module_notifier(&dhd_nb);
+}
+
+#else
+
+static int dhd_hook_init(void)
+{
+	pr_err(DRV ": dhd=1 needs an ARM kernel before 4.5 with writable module text\n");
+	return -EOPNOTSUPP;
+}
+
+static void dhd_hook_exit(void)
+{
+}
+
+#endif
 
 /* --- BAR2 ------------------------------------------------------------------ */
 
@@ -227,8 +374,8 @@ static const char *chip_get(void)
 	if (dhd) {
 		spin_lock_irqsave(&t->gate, t->gate_flags);
 		if (!t->running)
-			why = hooked ? "dhd has not started the firmware since the last chip reset"
-				     : "dhd not hooked: not loaded yet";
+			why = dhd_mod ? "dhd has not started the firmware since the last chip reset"
+				      : "dhd not hooked: load this module before dhd";
 		else if (!pci_is_enabled(t->pdev) || t->pdev->current_state != PCI_D0)
 			why = "device disabled or not in D0";
 		if (why)
@@ -509,6 +656,12 @@ static int status_show(struct seq_file *m, void *v)
 	const char *why;
 
 	seq_printf(m, "device   %s\nring     %#x\n", pci_name(t->pdev), ring);
+	if (dhd && !dhd_mod)
+		seq_puts(m, "dhd      not hooked\n");
+	else if (dhd)
+		seq_printf(m, "dhd      gate %s%s\n",
+			   t->running ? "open" : closed_by < 0 ? "closed, no download yet" : "closed by ",
+			   t->running || closed_by < 0 ? "" : dhd_hooks[closed_by]);
 	mutex_lock(&t->lock);
 	why = chip_get();
 	if (why) {
@@ -606,16 +759,11 @@ static int __init efw_monitor_dbg_init(void)
 	t->recs = t->hdr + R_RECORDS;
 
 	if (dhd) {
-		rc = register_module_notifier(&dhd_nb);
+		rc = dhd_hook_init();
 		if (rc) {
 			iounmap(t->hdr);
 			goto err;
 		}
-		mutex_lock(&hooks_lock);
-		dhd_hook();
-		mutex_unlock(&hooks_lock);
-		if (hooked)
-			pr_info(DRV ": dhd was already loaded: BAR2 is read from its next firmware download\n");
 	}
 
 	t->dir = debugfs_create_dir(DRV, NULL);
@@ -633,13 +781,8 @@ err:
 static void __exit efw_monitor_dbg_exit(void)
 {
 	debugfs_remove_recursive(t->dir);
-	if (dhd) {
-		unregister_module_notifier(&dhd_nb);
-		mutex_lock(&hooks_lock);
-		if (hooked)
-			dhd_unhook();
-		mutex_unlock(&hooks_lock);
-	}
+	if (dhd)
+		dhd_hook_exit();
 	iounmap(t->hdr);
 	pci_dev_put(t->pdev);
 	vfree(t);

@@ -196,61 +196,59 @@ not being read.
 
 ### With dhd
 
-Broadcom's own driver (read in bcmdhd 1.579.77.41 for kernel 4.4) loads the
-image the same way for the A7: to `rambase`, reset word to address 0. The
-patch is the same. Besides the linux-firmware image `patch_fw.py` knows the
-`rtecdc.bin` 10.10.122.309 of the Askey RTV1907; for another dhd image
-(`rtecdc.bin`, `fw_bcmdhd.bin`) give `--heap-literal`.
+Broadcom's own driver loads the image the same way for the A7: to `rambase`,
+reset word to address 0. The patch is the same. Besides the linux-firmware
+image `patch_fw.py` knows the `rtecdc.bin` 10.10.122.309 of the Askey RTV1907;
+for another dhd image give `--heap-literal`.
 
-dhd opens the image named by its `firmware_path` parameter at every download;
-a dhd built with `BCMEMBEDIMAGE` carries the image inside and reads no file.
-It downloads at probe, or, built with `ENABLE_INSMOD_NO_FW_LOAD` (Android),
-every time its interface comes up.
-
-dhd resets the chip, and may power it off, outside the device lock, so with
-`dhd=1` the module hooks it with kprobes instead. These, at entry, close the
-gate before dhd touches the chip:
+dhd resets the chip, and may power it off, outside the device lock. With
+`dhd=1` the module hooks dhd's module as it loads, before any of its code has
+run: the first instruction of each function below becomes a branch to a
+trampoline that closes a gate, runs that instruction and goes on into the
+function.
 
 | | |
 |---|---|
-| `pcie_watchdog_reset` | every chip watchdog: attach, release, remove, the `pcie_wd_reset` iovar |
-| `dhd_bus_download_firmware` | SYS_MEM reset, then the image |
+| `dhd_bus_download_firmware` | SYS_MEM and ARM resets, then the image; its return opens the gate |
+| `pcie_watchdog_reset` | every chip watchdog |
+| `si_core_reset`, `si_core_disable` | core resets, in the download and at attach |
 | `dhdpcie_free_irq` | first step of power off and remove |
-| `dhd_bus_release_dongle` | power off; with `DONGLE_ENABLE_ISOLATION` there is no watchdog |
 | `dhdpcie_bus_release` | remove |
+| `dhd_bus_release_dongle`, `dhdpcie_bus_release_dongle` | power off, with or without a watchdog |
 
-and a kretprobe opens it when `dhd_bus_download_firmware` returns success,
-with the ARM running the new image. The gate is a spinlock held across every
-BAR2 access, so a reset never starts in the middle of one, and reading starts
-with the firmware's first instruction. If dhd is a module loaded after this
-one, it is hooked as it loads, before its init runs; one already running is
-read from its next download. Removing dhd unhooks it. Needs `CONFIG_KPROBES`
-and `CONFIG_KRETPROBES`.
+A name also matches its GCC clones (`.constprop.N`); each match gets its own
+trampoline. The first three are required, the others are hooked where they
+exist. The gate opens when `dhd_bus_download_firmware` returns success, with
+the ARM running the new image, so the firmware's boot is read as it happens.
+It is a spinlock held across every BAR2 access, so no reset starts in the
+middle of one. `status` says whether dhd is hooked and which function last
+closed the gate.
+
+This needs an ARM kernel before 4.5 with writable module text (no
+`DEBUG_SET_MODULE_RONX`, no `THUMB2_KERNEL`) and `KALLSYMS`; no kprobes. A
+first instruction is moved only if it is a `push` without `pc` or an `ldr`
+with an immediate offset and no `pc`: anything else and dhd is not hooked
+(dmesg says which), and BAR2 is not read. dhd must load after this module,
+and this module cannot be removed while dhd is loaded: dhd runs its
+trampolines.
+
+Checked on the dhd.ko of 7.14.164.307 (cpe4.16L05, BCM63138, 3.4.11-rt19):
+all seven functions found start with `push` or `ldr r3, [r0]`. dhd opens
+`firmware_path` + `/4366c0/rtecdc.bin` (for the 4365 too), and needs nothing
+else from that directory: serve the patched image from one of its own
+(`ring=` and `d11=` as `patch_fw.py` prints them):
 
 ```sh
-insmod efw_monitor_dbg.ko ring=0x311f20 d11=0x18001000 dhd=1
+mkdir -p /tmp/dhd/4366c0
+cp /tmp/traced.bin /tmp/dhd/4366c0/rtecdc.bin
+insmod efw_monitor_dbg.ko ring=... d11=... dhd=1 pci=0000:01:00.0
 cat /sys/kernel/debug/efw_monitor_dbg/trace | nc PC_IP 5000 &
-insmod dhd.ko firmware_path=/tmp/traced.bin
+insmod dhd.ko firmware_path=/tmp/dhd
 ```
 
-A kprobe sees only real calls. All but `dhd_bus_release_dongle` are called
-from a file other than the one defining them, so only LTO could inline them;
-check a dhd you did not build, and `dhd_bus_release_dongle` always:
-
-```sh
-arm-linux-gnueabi-objdump -dr dhd.ko | awk '/^[0-9a-f]+ <.*>:$/ {f=$2}
-  /R_ARM_(CALL|JUMP24)/ && $NF ~ /^(pcie_watchdog_reset|dhd_bus_download_firmware|dhdpcie_free_irq|dhd_bus_release_dongle|dhdpcie_bus_release)$/ {print f, $NF}' | sort | uniq -c
-```
-
-Every caller listed in the sources should be there (`dhd_bus_devreset` twice
-for the power off). A dhd of another version may reset the chip from
-elsewhere: read its `pcie_watchdog_reset`, `si_core_reset` and power callers
-before trusting the list.
-
-Each download restarts the ring: the trace says `# ring restarted`. A dhd
-built with `DHD_PCIE_RUNTIMEPM` puts the device in D3 when idle, which no hook
-sees: BAR2 is not read out of D0, but turn it off (`idletime` iovar 0) before
-capturing.
+The other parameters of dhd stay those of the boot script. With other radios
+on the bus `pci=` picks the 4366 (`/sys/bus/pci/devices/*/device`). Every download
+restarts the ring: the trace says `# ring restarted`.
 
 ## What a watchpoint cannot see
 
