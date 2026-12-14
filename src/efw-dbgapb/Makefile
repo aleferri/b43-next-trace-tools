@@ -10,7 +10,7 @@ include $(INCLUDE_DIR)/package.mk
 define KernelPackage/efw-dbgapb
   SUBMENU:=Other modules
   TITLE:=Host-side Broadcom CA7 debug read over axi2apb
-  DEPENDS:=@PCI_SUPPORT @TARGET_bcm53xx
+  DEPENDS:=@PCI_SUPPORT @(TARGET_bcm53xx||TARGET_bcm4908)
   FILES:=$(PKG_BUILD_DIR)/efw_dbgapb.ko
 endef
 
