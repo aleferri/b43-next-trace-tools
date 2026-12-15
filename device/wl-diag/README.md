@@ -129,7 +129,7 @@ signatures checked on the x86 disassembly. What differs:
 
 ```sh
 cd x86_64 && make            # against /lib/modules/$(uname -r)/build
-insmod wl_diag.ko; dmesg | grep wl_diag; rmmod wl_diag   # the plan
+insmod wl_diag.ko; dmesg | grep wl_diag; rmmod wl_diag   # the plan, with wl loaded
 insmod wl_diag.ko arm=1
 ```
 
