@@ -664,11 +664,10 @@ def erom_report(ops, out):
         out.write(f"core 0x{c['id']:03x} {name:<10} rev {c['rev']:<3} mfg 0x{c['mfg']:03x}  {addr}\n")
 
 
-def write_srom(ops, path):
-    words = {}
-    for op in ops:
-        if op.off >= 0x3800 and op.off < 0x3a00 and op.width == 2 and op.kind == "R":
-            words[(op.off - 0x3800) >> 1] = op.val
+SROM_RD = re.compile(r"SROM\.RD word=0x([0-9a-f]+) val=0x([0-9a-f]+)")
+
+
+def write_srom(words, path):
     if not words:
         return 0
     n = max(words) + 1
@@ -687,7 +686,7 @@ def main():
                     help="capture format (default: binary is wl-mmio-trap, text is mmiotrace; "
                          "bpftrace and wl-diag must be named)")
     ap.add_argument("-o", "--out", help="decoded ops (default: stdout)")
-    ap.add_argument("--srom", help="write the SROM words read through the chipcommon alias here")
+    ap.add_argument("--srom", help="write the SROM words the driver read here")
     ap.add_argument("--erom", action="store_true",
                     help="print the cores enumerated from the EROM and exit")
     ap.add_argument("--no-bulk", action="store_true",
@@ -708,20 +707,23 @@ def main():
     if args.erom:
         erom_report(ops, sys.stdout)
         return
-    if args.srom:
-        n = write_srom(ops, args.srom)
-        print(f"srom: {n} words -> {args.srom}", file=sys.stderr)
-
     dec = Decoder(bulk_min=1 << 30 if args.no_bulk else 2,
                   mark_windows=args.mark_windows)
     out = open(args.out, "w") if args.out else sys.stdout
     n = 0
+    srom = {}
     for ts, line in dec.decode(ops):
         n += 1
         out.write(f"{ts:15.6f} #{n:<8} cpu0 {line}\n")
+        m = SROM_RD.match(line)
+        if m:
+            srom[int(m[1], 16)] = int(m[2], 16)
     if args.out:
         out.close()
         print(f"{n} ops -> {args.out}", file=sys.stderr)
+    if args.srom:
+        n = write_srom(srom, args.srom)
+        print(f"srom: {n} words -> {args.srom}", file=sys.stderr)
 
 
 if __name__ == "__main__":
