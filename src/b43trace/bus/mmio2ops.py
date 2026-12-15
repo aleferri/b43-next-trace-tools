@@ -1,6 +1,6 @@
 """Decode a bus-level capture of a PCIe BCMA wireless chip into op classes.
 
-Seven capture formats, the same device traffic:
+Eight capture formats, the same device traffic:
 
     mmiotrace     the Linux kernel's mmiotrace text, taken on an x86 host
                   (router-data/archer-t5e);
@@ -18,7 +18,12 @@ Seven capture formats, the same device traffic:
     wl-diag       the same accessors and config writes in the records of
                   device/wl-diag/x86_64/, loaded with bus=1;
     qemu-vfio     QEMU's vfio trace events of the chip passed through to a
-                  guest: BAR0's accesses and the config writes.
+                  guest: BAR0's accesses and the config writes;
+    efw           the accesses the chip's own ARM makes, as efw-monitor-dbg
+                  prints them: backplane addresses, so the core of each one
+                  is known (d11 at --d11, chipcommon at the enumeration
+                  base, any other as CORE.*). The ts column is the record's
+                  seq, the trace has no time; a gap record is a MARK.
 
 The trace is the raw MMIO traffic on BAR0 (16 KiB, PCIe gen2 layout):
 
@@ -325,10 +330,50 @@ def parse_qemu_vfio(path):
             yield Op(ts, "R", int(args[1]), int(off, 16), int(m["ret"], 16))
 
 
+# seq pc state addr op value rt insn, as efw_monitor_dbg's format_rec()
+EFW_LINE = re.compile(
+    r"^([0-9a-f]{8}) [0-9a-f]{8} [TA] (d11\+([0-9a-f]+)|([0-9a-f]{8}))\s+"
+    r"([RW?])([1248*?]) (\S+)")
+EFW_GAP = re.compile(r"^# gap: (.*)$")
+
+
+def parse_efw(path, d11=0x18001000):
+    """efw-monitor-dbg's records. The window is exact: a config write of
+    BAR0_WIN, kind 'C', goes before every access to a core other than the
+    one before it. An LDRD/STRD is its two words; an access whose value the
+    tracer did not record (an LDM/STM, a register past r12) is a MARK."""
+    base, seq = None, 0.0
+    for line in open(path):
+        m = EFW_GAP.match(line)
+        if m:
+            yield Op(seq, "M", 0, 0, "gap: " + m[1])
+            continue
+        m = EFW_LINE.match(line)
+        if not m:
+            continue
+        seq = float(int(m[1], 16))
+        addr = d11 + int(m[3], 16) if m[3] else int(m[4], 16)
+        kind, size, val = m[5], m[6], m[7]
+        if kind == "?" or size in "*?" or "-" in val.split(",")[0]:
+            yield Op(seq, "M", 0, 0, f"value not recorded: {kind}{size} 0x{addr:08x}")
+            continue
+        if addr & ~0xfff != base:
+            base = addr & ~0xfff
+            yield Op(seq, "C", 4, PCI_BAR0_WIN, base)
+        if size == "8":
+            words = val.split(",")
+            for i, w in enumerate(words):
+                if "-" not in w:
+                    yield Op(seq, kind, 4, (addr & 0xfff) + 4 * i, int(w, 16))
+            continue
+        yield Op(seq, kind, int(size), addr & 0xfff, int(val, 16))
+
+
 PARSERS = {"mmiotrace": parse_mmiotrace, "wl-mmio-trap": parse_wl_mmio_trap,
            "wl-mmio-trap-arm": parse_wl_mmio_trap_arm,
            "bpftrace": parse_bpftrace, "ftrace": parse_ftrace,
-           "wl-diag": parse_wl_diag, "qemu-vfio": parse_qemu_vfio}
+           "wl-diag": parse_wl_diag, "qemu-vfio": parse_qemu_vfio,
+           "efw": parse_efw}
 
 
 def guess_format(path):
@@ -340,6 +385,8 @@ def guess_format(path):
         return "wl-mmio-trap"
     if "vfio_" in text:
         return "qemu-vfio"
+    if EFW_LINE.match(text.split("\n", 1)[0]):
+        return "efw"
     # Both are ftrace buffers; mmiotrace names its own tracer.
     if text.startswith("# tracer:") and not text.startswith("# tracer: mmiotrace"):
         return "ftrace"
@@ -693,6 +740,8 @@ def main():
                     help="expand auto-increment runs into single OBJ ops")
     ap.add_argument("--mark-windows", action="store_true",
                     help="emit a WIN line where the sliding window is inferred to move")
+    ap.add_argument("--d11", type=lambda x: int(x, 0), default=0x18001000,
+                    help="efw: the d11 core's base (default 0x18001000)")
     ap.add_argument("--keep-delay", action="store_true",
                     help="emit wl's osl_delay calls as DELAY us=N lines (bpftrace, ftrace and wl-diag only)")
     args = ap.parse_args()
@@ -702,6 +751,8 @@ def main():
         if fmt not in ("bpftrace", "ftrace", "wl-diag"):
             ap.error(f"--keep-delay: {fmt} captures do not record osl_delay")
         ops = list(PARSERS[fmt](args.trace, keep_delay=True))
+    elif fmt == "efw":
+        ops = list(parse_efw(args.trace, args.d11))
     else:
         ops = list(PARSERS[fmt](args.trace))
     if args.erom:
@@ -709,6 +760,8 @@ def main():
         return
     dec = Decoder(bulk_min=1 << 30 if args.no_bulk else 2,
                   mark_windows=args.mark_windows)
+    if fmt == "efw":
+        dec.cores = {args.d11: CORE_D11, SI_ENUM_BASE: CORE_CC}
     out = open(args.out, "w") if args.out else sys.stdout
     n = 0
     srom = {}

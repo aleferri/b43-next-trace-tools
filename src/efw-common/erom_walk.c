@@ -7,7 +7,8 @@
  *   !(w & 1)         : not valid, stepped over one word (as bcma does).
  *   (w & 0x6) == 4   : address descriptor. base = w & ~0xfff; kind = w[7:6]
  *                      (0 slave, 1 bridge, 2 swrap, 3 mwrap). If w&8, a
- *                      64-bit base: the next word is the high 32 bits.
+ *                      64-bit base: the next word is the high 32 bits,
+ *                      reported in addrhi.
  *                      Size: 4 KB << w[5:4], or, if (w & 0x30) == 0x30, the
  *                      size descriptor that follows (size = szw & ~0xfff),
  *                      plus its own high word when its bit 3 is set (sizes
@@ -72,13 +73,16 @@ int erom_walk(erom_read_fn read, void *rctx,
 		}
 
 		if ((w & 0x6) == 4) {		/* address descriptor */
-			u32 base = w & ~0xfffu;
+			u32 base = w & ~0xfffu, hi = 0;
 			unsigned kind = (w >> 6) & 3;
 			u32 size = 0x1000u << ((w >> 4) & 3);
 
 			i++;
-			if (w & 8)		/* 64-bit base high word */
+			if (w & 8) {		/* 64-bit base high word */
+				if (read(rctx, i, &hi) < 0)
+					break;
 				i++;
+			}
 			if ((w & 0x30) == 0x30) {
 				u32 szw;
 
@@ -91,6 +95,7 @@ int erom_walk(erom_read_fn read, void *rctx,
 			}
 			if (have && cur.naddr < 8) {
 				cur.addr[cur.naddr] = base;
+				cur.addrhi[cur.naddr] = hi;
 				cur.kind[cur.naddr] = (u8)kind;
 				cur.size[cur.naddr] = size;
 				cur.naddr++;
