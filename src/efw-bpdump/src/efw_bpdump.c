@@ -4,7 +4,7 @@
  * model of the chip. Read from userspace through the BAR0 window (bp.h);
  * nothing is decoded but the EROM, to know where to read. See README.
  *
- *   efw-bpdump [-a] [-m] [-f] [-n] [-r ADDR:LEN]... BDF
+ *   efw-bpdump [-a] [-m] [-u] [-f] [-n] [-r ADDR:LEN]... BDF
  */
 
 #include <signal.h>
@@ -22,7 +22,7 @@
 #define EROM_MAX_WORDS	1024
 #define MAX_CORES	64
 #define CORE_MAX	0x10000u
-#define BUS_RUN_MAX	64
+#define MEM_RUN_MAX	1024
 
 #define MFG_ARM		0x43b
 #define MFG_BRCM	0x4bf
@@ -65,11 +65,11 @@ static const struct {
 	{ "pmu-regcontrol", 0x658, 0x65c, 0 },
 	{ "pmu-pllcontrol", 0x660, 0x664, 0 },
 };
-#define PMU_TABLE_LEN	64
+#define PMU_TABLE_LEN	32	/* the selectors have 5 bits */
 
 static struct erom_core cores[MAX_CORES];
 static int ncores;
-static bool opt_all, opt_mem, opt_force, opt_nowrite;
+static bool opt_all, opt_mem, opt_up, opt_force, opt_nowrite;
 
 static void note(const char *fmt, ...)
 {
@@ -92,8 +92,9 @@ static void word(int r, uint32_t v)
 }
 
 /* "== name base len", then "addr: w0 .. w7"; stops at the first word the
- * window cannot reach, or after BUS_RUN_MAX errors in a row. */
-static int dump(const char *name, uint32_t base, uint32_t len)
+ * window cannot reach, or after maxrun errors in a row (0: never). */
+static int dump_run(const char *name, uint32_t base, uint32_t len,
+		    uint32_t maxrun)
 {
 	uint32_t off, v = 0, nbus = 0, run = 0;
 	int r;
@@ -116,7 +117,7 @@ static int dump(const char *name, uint32_t base, uint32_t len)
 			continue;
 		}
 		nbus++;
-		if (++run == BUS_RUN_MAX && off + 4 < len) {
+		if (++run == maxrun && off + 4 < len) {
 			if (off % 32 != 28)
 				printf("\n");
 			note("error: %u reads in a row answered with an error, "
@@ -127,6 +128,11 @@ static int dump(const char *name, uint32_t base, uint32_t len)
 	if (nbus)
 		note("%u words of %s answered with an error", nbus, name);
 	return 0;
+}
+
+static int dump(const char *name, uint32_t base, uint32_t len)
+{
+	return dump_run(name, base, len, 0);
 }
 
 static void dump_ranges(const char *name, uint32_t base,
@@ -319,6 +325,71 @@ static void dump_pmu_tables(uint32_t base)
 	}
 }
 
+/* -u: SYSMEM out of reset and clocked, as brcmf_chip_sysmem_ramsize brings
+ * it up to read its banks (brcmf_chip_ai_resetcore, no core flags): put in
+ * reset forced and clocked, released, then clocked only. sysmem_down puts
+ * back the reset and ioctrl it had. */
+static uint32_t sysmem_ioctl0, sysmem_rst0;
+static int sysmem_wrap = -1;
+
+static void agent_wr(uint32_t wrap, uint32_t off, uint32_t val)
+{
+	uint32_t rb;
+
+	bp_wr(wrap + off, val);
+	bp_rd(wrap + off, &rb);
+}
+
+static void sysmem_up(const struct erom_core *c)
+{
+	uint32_t wrap, rst = 0;
+	int i;
+
+	for (unsigned int j = 0; c && j < c->naddr; j++)
+		if (c->kind[j] == KIND_SWRAP)
+			sysmem_wrap = j;
+	if (sysmem_wrap < 0)
+		return;
+	wrap = c->addr[sysmem_wrap];
+	if (bp_rd(wrap + DMP_IOCTL, &sysmem_ioctl0) ||
+	    bp_rd(wrap + DMP_RESETCTRL, &sysmem_rst0)) {
+		sysmem_wrap = -1;
+		return;
+	}
+	if (!(sysmem_rst0 & RESETCTRL_RESET)) {
+		agent_wr(wrap, DMP_IOCTL, IOCTL_FGC | IOCTL_CLK);
+		agent_wr(wrap, DMP_RESETCTRL, RESETCTRL_RESET);
+		usleep(20);
+	}
+	agent_wr(wrap, DMP_IOCTL, IOCTL_FGC | IOCTL_CLK);
+	for (i = 0; i < 50; i++) {
+		if (bp_rd(wrap + DMP_RESETCTRL, &rst) || !(rst & RESETCTRL_RESET))
+			break;
+		bp_wr(wrap + DMP_RESETCTRL, 0);
+		usleep(40);
+	}
+	agent_wr(wrap, DMP_IOCTL, IOCTL_CLK);
+	note("sysmem up: was ioctrl 0x%08x resetctrl 0x%08x", sysmem_ioctl0,
+	     sysmem_rst0);
+}
+
+static void sysmem_down(const struct erom_core *c)
+{
+	uint32_t wrap;
+
+	if (sysmem_wrap < 0)
+		return;
+	wrap = c->addr[sysmem_wrap];
+	if (sysmem_rst0 & RESETCTRL_RESET) {
+		agent_wr(wrap, DMP_IOCTL, IOCTL_FGC | IOCTL_CLK);
+		agent_wr(wrap, DMP_RESETCTRL, RESETCTRL_RESET);
+		usleep(20);
+	}
+	agent_wr(wrap, DMP_IOCTL, sysmem_ioctl0);
+	note("sysmem back: ioctrl 0x%08x resetctrl 0x%08x", sysmem_ioctl0,
+	     sysmem_rst0);
+}
+
 /* D11, SYSMEM, the ARM and any other Broadcom core behind an agent: read
  * only when up, or with -f; their first region, 64 KiB at most. */
 static void dump_gated_cores(void)
@@ -389,9 +460,9 @@ static void dump_mem(void)
 		if ((int)j == first || c->kind[j] != KIND_SLAVE || c->addrhi[j])
 			continue;
 		if (!c->addr[j])
-			dump("sysmem-rom", c->addr[j], c->size[j]);
+			dump_run("sysmem-rom", c->addr[j], c->size[j], MEM_RUN_MAX);
 		else if (opt_mem)
-			dump("sysmem-ram", c->addr[j], c->size[j]);
+			dump_run("sysmem-ram", c->addr[j], c->size[j], MEM_RUN_MAX);
 	}
 }
 
@@ -421,11 +492,12 @@ static void on_signal(int sig)
 static void usage(void)
 {
 	fprintf(stderr,
-		"usage: efw-bpdump [-a] [-m] [-f] [-n] [-r ADDR:LEN]... BDF\n"
+		"usage: efw-bpdump [-a] [-m] [-u] [-f] [-n] [-r ADDR:LEN]... BDF\n"
 		"  -a  also the risky reads (README)\n"
 		"  -m  also SYSMEM's RAM, whole\n"
+		"  -u  bring SYSMEM up for its reads (ROM), as brcmfmac does\n"
 		"  -f  read the cores whose agents say down\n"
-		"  -n  no writes: skip the PMU's indirect tables\n"
+		"  -n  no writes: skip the PMU's indirect tables (not with -u)\n"
 		"  -r  a backplane range, also\n");
 	exit(2);
 }
@@ -438,10 +510,11 @@ int main(int argc, char **argv)
 	static char res[1024];
 	const struct erom_core *c;
 
-	while ((opt = getopt(argc, argv, "amfnr:")) != -1) {
+	while ((opt = getopt(argc, argv, "amufnr:")) != -1) {
 		switch (opt) {
 		case 'a': opt_all = true; break;
 		case 'm': opt_mem = true; break;
+		case 'u': opt_up = true; break;
 		case 'f': opt_force = true; break;
 		case 'n': opt_nowrite = true; break;
 		case 'r':
@@ -453,7 +526,7 @@ int main(int argc, char **argv)
 		default: usage();
 		}
 	}
-	if (optind + 1 != argc)
+	if (optind + 1 != argc || (opt_up && opt_nowrite))
 		usage();
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	if (bp_open(argv[optind]) < 0)
@@ -463,8 +536,9 @@ int main(int argc, char **argv)
 	signal(SIGTERM, on_signal);
 	signal(SIGPIPE, on_signal);
 
-	note("efw-bpdump %s%s%s%s%s", argv[optind], opt_all ? " -a" : "",
-	     opt_mem ? " -m" : "", opt_force ? " -f" : "", opt_nowrite ? " -n" : "");
+	note("efw-bpdump %s%s%s%s%s%s", argv[optind], opt_all ? " -a" : "",
+	     opt_mem ? " -m" : "", opt_up ? " -u" : "", opt_force ? " -f" : "",
+	     opt_nowrite ? " -n" : "");
 	if (bp_resources(res, sizeof(res)) > 0)
 		for (char *l = strtok(res, "\n"); l; l = strtok(NULL, "\n"))
 			note("resource %s", l);
@@ -483,15 +557,19 @@ int main(int argc, char **argv)
 		return 1;
 	dump_wrappers(false);
 	c = find(ID_PMU);
-	dump_core("pmu", c, BP_WIN_SIZE);
+	dump_core("pmu", c, CORE_MAX);
 	if (!opt_nowrite)
 		dump_pmu_tables(c ? c->addr[first_slave(c)] : CC_BASE);
-	dump_core("gci", find(ID_GCI), BP_WIN_SIZE);
-	dump_core("pcie2", find(ID_PCIE2), BP_WIN_SIZE);
-	dump_core("pcie", find(ID_PCIE), BP_WIN_SIZE);
+	dump_core("gci", find(ID_GCI), CORE_MAX);
+	dump_core("pcie2", find(ID_PCIE2), CORE_MAX);
+	dump_core("pcie", find(ID_PCIE), CORE_MAX);
+	if (opt_up)
+		sysmem_up(find(ID_SYSMEM));
 	dump_gated_cores();
 
 	dump_mem();
+	if (opt_up)
+		sysmem_down(find(ID_SYSMEM));
 	if (opt_all) {
 		dump("chipcommon-high", CC_BASE + 0x800, 0x800);
 		dump_wrappers(true);

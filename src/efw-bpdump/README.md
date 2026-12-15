@@ -33,31 +33,35 @@ ssh root@router efw-bpdump -a 0000:01:00.0 > cold-0-a.txt
 
 Reset values are the cold chip's: boot without brcmfmac/dhd loaded
 (OpenWrt: move `/etc/modules.d/*brcmfmac*` away and reboot), dump, then
-`-a`. The ROM is read only while SYSMEM is up, which on a cold chip it may
-not be; it is the same in any state, so it can be read after the driver
-has been loaded and removed:
+`-a`. Where the driver cannot be kept from loading (the FASTGate's dhd),
+remove it and dump the state it leaves.
+
+The ROM is read only while SYSMEM is up; dhd and brcmfmac leave it in
+reset. `-u` brings it up as brcmfmac does to read its banks, and puts it
+back after:
 
 ```sh
-modprobe brcmfmac; sleep 10; rmmod brcmfmac
-ssh root@router efw-bpdump -m 0000:01:00.0 > warm-0.txt
+ssh root@router efw-bpdump -u 0000:01:00.0 > after-dhd-0.txt
 ```
 
 | option | |
 |---|---|
-| (none) | the configuration space, ChipCommon 0x000-0x7ff, the EROM, each agent's registers (aidmp.h's), the PMU core and its tables, GCI, the PCIe core, every other Broadcom core whose agents say up (clocked, not forced, out of reset: its first region, 64 KiB at most), SYSMEM's region at 0, the ROM the ARM boots from |
+| (none) | the configuration space, ChipCommon 0x000-0x7ff, the EROM, each agent's registers (aidmp.h's), the PMU, GCI and PCIe cores whole and the PMU's tables, every other Broadcom core whose agents say up (clocked, not forced, out of reset: its first region, 64 KiB at most), SYSMEM's region at 0, the ROM the ARM boots from |
 | `-a` | the risky reads, last: ChipCommon 0x800-0xfff (the SPROM/OTP shadow), each agent's whole 4 KiB, the ARM components' registers (OOB router, AXI2APB...) but the default slave and the empty space, the CA7's other regions, BAR0 0x2000-0x7fff as BAR0 maps it |
 | `-m` | SYSMEM's other regions, the RAM, whole |
+| `-u` | SYSMEM brought up for its reads (`brcmf_chip_ai_resetcore`, no core flags), then put back in the reset and ioctrl it had |
 | `-f` | the cores and memories whose agents say down, too: a read of a core in reset can hang the backplane, and the PCIe link with it |
-| `-n` | no writes: the PMU's tables are left out |
+| `-n` | no writes: the PMU's tables are left out; not with `-u` |
 | `-r ADDR:LEN` | a backplane range, too (up to 16) |
 
 Never read: regions above 4 GiB, the PCIe core's regions past its
 registers (they are the host's memory, seen from the chip), the ARM
 default slave and the empty space (decode errors).
 
-The only writes are the window and, unless `-n`, the selectors of the
-PMU's resource, chip control, regulator control and PLL control tables
-(0x620, 0x650, 0x658, 0x660), each put back after its 64 entries.
+The only writes are the window, unless `-n` the selectors of the PMU's
+resource, chip control, regulator control and PLL control tables (0x620,
+0x650, 0x658, 0x660), each put back after its 32 entries, and with `-u`
+SYSMEM's ioctrl and resetctrl.
 
 ## Output
 
@@ -81,6 +85,7 @@ The words are the chip's, little-endian values as read. `????????` is a
 word the chip answered with an error: an external abort, SIGBUS, which
 the tool survives; the kernel logs each one (`Unhandled fault: external
 abort on non-linefetch`). A 4366 that dhd has let go (FASTGate, dhd
-removed) answers so from ChipCommon 0x10, the OTP's first register. After 64 in a row the section is left, with a
-`# error` line; each section with any says how many. `# end` is the last
-line of a complete run.
+removed) answers so from ChipCommon 0x10, the OTP's first register, and
+for the PMU core's first 256 bytes. A section with any says how many; a
+memory is left after 1024 in a row, with a `# error` line. `# end` is the
+last line of a complete run.
