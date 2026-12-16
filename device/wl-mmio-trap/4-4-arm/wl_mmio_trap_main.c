@@ -838,7 +838,7 @@ static ssize_t proc_write(struct file *f, const char __user *buf, size_t count,
 	} else if (!strncmp(cmd, "mark ", 5)) {
 		char label[13] = { 0 };
 
-		strncpy(label, cmd + 5, 12);
+		memcpy(label, cmd + 5, min_t(size_t, strnlen(cmd + 5, 12), 12));
 		emit_mark(label);
 	} else {
 		return -EINVAL;
