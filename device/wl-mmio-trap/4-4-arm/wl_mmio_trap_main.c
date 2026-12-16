@@ -101,10 +101,26 @@ static ulong scan_len;
 module_param(scan_len, ulong, 0444);
 MODULE_PARM_DESC(scan_len, "multi mode: length of the scanned physical range");
 
+static ulong ioremap_hook;
+module_param(ioremap_hook, ulong, 0444);
+MODULE_PARM_DESC(ioremap_hook, "multi mode: address of arch_ioremap_caller; traps new mappings as they are made (attach capture)");
+
+static ulong iounmap_hook;
+module_param(iounmap_hook, ulong, 0444);
+MODULE_PARM_DESC(iounmap_hook, "multi mode: address of arch_iounmap (needed with ioremap_hook)");
+
 static ulong skip_off, skip_len;
 module_param(skip_off, ulong, 0444);
 MODULE_PARM_DESC(skip_off, "multi mode: offset in every 16 MB window that is not trapped (e.g. VASIP memory, written with stm)");
 module_param(skip_len, ulong, 0444);
+
+static int hook_verbose;
+module_param(hook_verbose, int, 0644);
+static ulong ioremap_expect, iounmap_expect;
+module_param(ioremap_expect, ulong, 0444);
+MODULE_PARM_DESC(ioremap_expect, "value arch_ioremap_caller must hold (__arm_ioremap_caller)");
+module_param(iounmap_expect, ulong, 0444);
+MODULE_PARM_DESC(iounmap_expect, "value arch_iounmap must hold (__iounmap)");
 
 static ulong fsr_info_fn7;
 module_param(fsr_info_fn7, ulong, 0444);
@@ -394,6 +410,7 @@ struct mregion {
 	size_t len;
 	phys_addr_t phys;
 	struct mmio_window *win;
+	unsigned long map;	/* va the owning ioremap returned */
 };
 
 static struct mregion mreg[MAX_MREG];
@@ -463,6 +480,7 @@ static void m_add_one(unsigned long va, unsigned long pfn, unsigned int n)
 	mreg[n_mreg].len = (size_t)n * PAGE_SIZE;
 	mreg[n_mreg].phys = (phys_addr_t)pfn << PAGE_SHIFT;
 	mreg[n_mreg].win = w;
+	mreg[n_mreg].map = va;
 	smp_wmb();	/* the entry before the count the handler reads */
 	n_mreg++;
 }
@@ -576,6 +594,124 @@ static const struct mregion *m_find(unsigned long addr)
 		if (addr >= mreg[i].base && addr < mreg[i].base + mreg[i].len)
 			return &mreg[i];
 	return NULL;
+}
+
+/* ---- ioremap watch -------------------------------------------------------
+ * The vendor code maps each core while wl attaches and touches it at once,
+ * so a poll is too late. arch_ioremap_caller/arch_iounmap are the function
+ * pointers every ioremap/iounmap on this kernel goes through: a mapping of
+ * the scanned range is trapped before ioremap returns, and a trapped
+ * mapping is given back before iounmap frees it.
+ */
+typedef void __iomem *(*ioremap_fn_t)(phys_addr_t, size_t, unsigned int,
+				      void *);
+typedef void (*iounmap_fn_t)(volatile void __iomem *);
+
+static ioremap_fn_t *ioremap_slot, orig_ioremap;
+static iounmap_fn_t *iounmap_slot, orig_iounmap;
+static atomic_t n_hooked = ATOMIC_INIT(0);
+static atomic_t hook_inside = ATOMIC_INIT(0);
+
+static void __iomem *hook_ioremap(phys_addr_t p, size_t sz, unsigned int mt,
+				  void *caller)
+{
+	void __iomem *v;
+	unsigned long va, off;
+	int i, first;
+
+	atomic_inc(&hook_inside);
+	v = orig_ioremap(p, sz, mt, caller);
+	if (hook_verbose)
+		pr_info("wl_mmio_trap: hook %08llx +%zx mt %u -> %p by %pS\n",
+			(unsigned long long)p, sz, mt, v, caller);
+	if (v && p >= scan_phys && p + sz <= scan_phys + scan_len) {
+		off = (unsigned long)p & ~PAGE_MASK;
+		va = (unsigned long)v - off;
+		mutex_lock(&m_lock);
+		first = n_mreg;
+		m_add(va, (unsigned long)(p >> PAGE_SHIFT),
+		      DIV_ROUND_UP(sz + off, PAGE_SIZE));
+		for (i = first; i < n_mreg; i++) {
+			mreg[i].map = va;
+			if (m_closed)
+				mmio_pte_close(mreg[i].win);
+		}
+		mutex_unlock(&m_lock);
+		atomic_inc(&n_hooked);
+		pr_info("wl_mmio_trap: ioremap %08llx +%zx -> %p by %pS%s\n",
+			(unsigned long long)p, sz, v, caller,
+			m_closed ? ", trapping" : "");
+	}
+	atomic_dec(&hook_inside);
+	return v;
+}
+
+static void hook_iounmap(volatile void __iomem *addr)
+{
+	unsigned long va = (unsigned long)addr & PAGE_MASK;
+	int i;
+
+	atomic_inc(&hook_inside);
+	mutex_lock(&m_lock);
+	for (i = 0; i < n_mreg; i++) {
+		if (mreg[i].win && mreg[i].map == va) {
+			mmio_pte_release(mreg[i].win);
+			mreg[i].win = NULL;
+			mreg[i].len = 0;
+			smp_wmb();
+			mreg[i].base = 0;
+			pr_info("wl_mmio_trap: iounmap %08lx (region %d)\n", va, i);
+		}
+	}
+	mutex_unlock(&m_lock);
+	orig_iounmap(addr);
+	atomic_dec(&hook_inside);
+}
+
+static int hooks_install(void)
+{
+	ioremap_fn_t want_map;
+	iounmap_fn_t want_unmap;
+
+	if (!ioremap_hook && !iounmap_hook)
+		return 0;
+	if (!ioremap_hook || !iounmap_hook || !multi_mode()) {
+		pr_err("wl_mmio_trap: ioremap_hook needs iounmap_hook and scan_phys/scan_len\n");
+		return -EINVAL;
+	}
+	want_map = (ioremap_fn_t)ioremap_expect;
+	want_unmap = (iounmap_fn_t)iounmap_expect;
+	ioremap_slot = (ioremap_fn_t *)ioremap_hook;
+	iounmap_slot = (iounmap_fn_t *)iounmap_hook;
+	if (!want_map || !want_unmap || *ioremap_slot != want_map ||
+	    *iounmap_slot != want_unmap) {
+		pr_err("wl_mmio_trap: hook slots hold %p/%p, expected __arm_ioremap_caller %p/__iounmap %p\n",
+		       *ioremap_slot, *iounmap_slot, want_map, want_unmap);
+		ioremap_slot = NULL;
+		iounmap_slot = NULL;
+		return -EINVAL;
+	}
+	orig_ioremap = *ioremap_slot;
+	orig_iounmap = *iounmap_slot;
+	smp_wmb();
+	WRITE_ONCE(*iounmap_slot, hook_iounmap);
+	WRITE_ONCE(*ioremap_slot, hook_ioremap);
+	pr_info("wl_mmio_trap: ioremap/iounmap hooks installed: %p=%p %p=%p\n",
+		ioremap_slot, *ioremap_slot, iounmap_slot, *iounmap_slot);
+	return 0;
+}
+
+static void hooks_remove(void)
+{
+	if (ioremap_slot)
+		WRITE_ONCE(*ioremap_slot, orig_ioremap);
+	if (iounmap_slot)
+		WRITE_ONCE(*iounmap_slot, orig_iounmap);
+	ioremap_slot = NULL;
+	iounmap_slot = NULL;
+	synchronize_sched();
+	while (atomic_read(&hook_inside))
+		msleep(10);
 }
 
 /*
@@ -1068,8 +1204,9 @@ static ssize_t proc_write(struct file *f, const char __user *buf, size_t count,
 			region_open();
 	} else if (!strcmp(cmd, "status")) {
 		if (multi_mode())
-			pr_info("wl_mmio_trap: multi: %d regions, %s\n",
-				n_mreg, m_closed ? "trapping" : "open");
+			pr_info("wl_mmio_trap: multi: %d regions, %s, %d hooked ioremaps\n",
+				n_mreg, m_closed ? "trapping" : "open",
+				atomic_read(&n_hooked));
 		pr_info("wl_mmio_trap: %s, emulated=%d dd=%d foreign=%d not-ls=%d mismatch=%d cond=%d drops=%d\n",
 			live.win && mmio_pte_is_closed(live.win) ? "trapping" : "open",
 			atomic_read(&n_emulated), atomic_read(&n_dd),
@@ -1157,8 +1294,8 @@ static int __init wmt_init(void)
 			pr_err("wl_mmio_trap: ioremap of the scan alias failed\n");
 			err = -ENOMEM;
 		} else {
-			err = 0;
-			if (autoarm)
+			err = hooks_install();
+			if (!err && autoarm)
 				m_close();
 			else
 				pr_info("wl_mmio_trap: multi %08lx +%lx, waiting for 'on'\n",
@@ -1184,6 +1321,7 @@ static int __init wmt_init(void)
 static void __exit wmt_exit(void)
 {
 	WRITE_ONCE(unloading, true);
+	hooks_remove();
 	region_open();
 	if (multi_mode())
 		m_open();
