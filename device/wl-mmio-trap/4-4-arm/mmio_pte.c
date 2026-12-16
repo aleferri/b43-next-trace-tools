@@ -133,8 +133,15 @@ void mmio_pte_open(struct mmio_window *w)
 
 	if (!w || !w->closed)
 		return;
-	for (i = 0; i < w->npages; i++)
+	for (i = 0; i < w->npages; i++) {
+		pte_t absent = pte_make_absent(w->pages[i].orig);
+
+		/* The owner may have unmapped (and the VA been reused) while
+		 * it was closed: only restore a pte that is still ours. */
+		if (pte_val(*w->pages[i].ptep) != pte_val(absent))
+			continue;
 		as_set_pte_ext(w->pages[i].ptep, w->pages[i].orig);
+	}
 	w->closed = false;
 	as_flush_tlb_kernel(w->base, w->base + w->len);
 }
