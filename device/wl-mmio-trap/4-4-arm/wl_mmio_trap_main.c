@@ -93,6 +93,14 @@ static int poll_secs = 60;
 module_param(poll_secs, int, 0444);
 MODULE_PARM_DESC(poll_secs, "how long to wait for wl to map the window");
 
+static ulong scan_phys;
+module_param(scan_phys, ulong, 0444);
+MODULE_PARM_DESC(scan_phys, "multi mode: trap every kernel mapping of [scan_phys, scan_phys+scan_len) (SoC cores, many ioremaps)");
+
+static ulong scan_len;
+module_param(scan_len, ulong, 0444);
+MODULE_PARM_DESC(scan_len, "multi mode: length of the scanned physical range");
+
 static ulong fsr_info_fn7;
 module_param(fsr_info_fn7, ulong, 0444);
 MODULE_PARM_DESC(fsr_info_fn7, "address of fsr_info[7].fn, for a kernel without KALLSYMS_ALL (from System.map)");
@@ -366,6 +374,180 @@ static void dd_on_mmio_write(struct trap_region *r, u32 off, u32 val)
 	raw_spin_unlock_irqrestore(&dd_lock, flags);
 }
 
+/* ---- multi mode -------------------------------------------------------
+ * On SoCs where the cores are not behind one BAR, the vendor's si/ai code
+ * ioremaps each core (and wl the whole range) separately. Every kernel
+ * mapping of the scanned range is a region: a run of pages contiguous in VA
+ * and in pfn. A trapped access is emulated through one alias of the whole
+ * range and logged with its physical address (MMIO_AUX_PHYS).
+ */
+#define MMIO_AUX_PHYS	0x00000400
+#define MAX_MREG	1024
+
+struct mregion {
+	unsigned long base;
+	size_t len;
+	phys_addr_t phys;
+	struct mmio_window *win;
+};
+
+static struct mregion mreg[MAX_MREG];
+static int n_mreg;
+static void __iomem *scan_alias;
+static bool m_active;		/* read by the fault handler */
+static bool m_closed;
+static DEFINE_MUTEX(m_lock);
+
+static bool multi_mode(void)
+{
+	return scan_phys && scan_len;
+}
+
+static void m_release_all(void)
+{
+	int i;
+
+	for (i = 0; i < n_mreg; i++) {
+		mmio_pte_release(mreg[i].win);
+		mreg[i].win = NULL;
+	}
+	n_mreg = 0;
+}
+
+static void m_add(unsigned long va, unsigned long pfn, unsigned int n)
+{
+	struct mmio_window *w;
+
+	if (n_mreg >= MAX_MREG) {
+		pr_warn("wl_mmio_trap: more than %d regions, %lx not trapped\n",
+			MAX_MREG, va);
+		return;
+	}
+	w = mmio_pte_arm(va, (size_t)n * PAGE_SIZE);
+	if (!w) {
+		pr_warn("wl_mmio_trap: region %lx +%u pages: no simple ptes, not trapped\n",
+			va, n);
+		return;
+	}
+	mreg[n_mreg].base = va;
+	mreg[n_mreg].len = (size_t)n * PAGE_SIZE;
+	mreg[n_mreg].phys = (phys_addr_t)pfn << PAGE_SHIFT;
+	mreg[n_mreg].win = w;
+	smp_wmb();	/* the entry before the count the handler reads */
+	n_mreg++;
+}
+
+/* Called with the regions open. Walk the vmalloc range for ptes into the
+ * scanned range, except this module's own alias. */
+static int m_discover(void)
+{
+	unsigned long lo = (unsigned long)(scan_phys >> PAGE_SHIFT);
+	unsigned long hi = lo + (unsigned long)(scan_len >> PAGE_SHIFT);
+	unsigned long a0 = (unsigned long)scan_alias;
+	unsigned long a1 = a0 + scan_len;
+	unsigned long start = (unsigned long)VMALLOC_START & PGDIR_MASK;
+	unsigned long end = (unsigned long)VMALLOC_END;
+	unsigned long run_va = 0, run_pfn = 0, va;
+	unsigned int run_n = 0;
+	int i;
+
+	m_release_all();
+	for (va = start; va < end && va >= start; va += PAGE_SIZE) {
+		pte_t *ptep;
+		unsigned long pfn;
+
+		if ((va & ~PGDIR_MASK) == 0 && !mmio_pte_walk(va)) {
+			/* no table for this directory: skip it whole */
+			if (run_n)
+				m_add(run_va, run_pfn, run_n);
+			run_n = 0;
+			va += PGDIR_SIZE - PAGE_SIZE;
+			continue;
+		}
+		if (va < (unsigned long)VMALLOC_START || (va >= a0 && va < a1)) {
+			ptep = NULL;
+		} else {
+			ptep = mmio_pte_walk(va);
+		}
+		if (!ptep || !pte_present(*ptep) ||
+		    (pfn = pte_pfn(*ptep)) < lo || pfn >= hi) {
+			if (run_n)
+				m_add(run_va, run_pfn, run_n);
+			run_n = 0;
+			continue;
+		}
+		if (run_n && va == run_va + run_n * PAGE_SIZE &&
+		    pfn == run_pfn + run_n) {
+			run_n++;
+			continue;
+		}
+		if (run_n)
+			m_add(run_va, run_pfn, run_n);
+		run_va = va;
+		run_pfn = pfn;
+		run_n = 1;
+	}
+	if (run_n)
+		m_add(run_va, run_pfn, run_n);
+
+	for (i = 0; i < n_mreg; i++)
+		pr_info("wl_mmio_trap: region %d: va %08lx phys %08llx +%zx\n",
+			i, mreg[i].base, (unsigned long long)mreg[i].phys,
+			mreg[i].len);
+	return n_mreg ? 0 : -ENOENT;
+}
+
+static void m_close(void)
+{
+	int i;
+
+	mutex_lock(&m_lock);
+	if (!m_closed) {
+		m_discover();
+		WRITE_ONCE(m_active, true);
+		smp_wmb();	/* active before the ptes go invalid */
+		for (i = 0; i < n_mreg; i++)
+			if (mreg[i].win)
+				mmio_pte_close(mreg[i].win);
+		m_closed = true;
+		pr_info("wl_mmio_trap: trapping %d regions\n", n_mreg);
+	}
+	mutex_unlock(&m_lock);
+}
+
+/* Must not sleep: also called from the overflow worker. */
+static void m_open_locked(void)
+{
+	int i;
+
+	if (m_closed) {
+		for (i = 0; i < n_mreg; i++)
+			if (mreg[i].win)
+				mmio_pte_open(mreg[i].win);
+		smp_wmb();	/* ptes valid before active is cleared */
+		WRITE_ONCE(m_active, false);
+		m_closed = false;
+	}
+}
+
+static void m_open(void)
+{
+	mutex_lock(&m_lock);
+	m_open_locked();
+	mutex_unlock(&m_lock);
+}
+
+static const struct mregion *m_find(unsigned long addr)
+{
+	int i, n = READ_ONCE(n_mreg);
+
+	smp_rmb();
+	for (i = 0; i < n; i++)
+		if (addr >= mreg[i].base && addr < mreg[i].base + mreg[i].len)
+			return &mreg[i];
+	return NULL;
+}
+
 /*
  * The replacement for fsr_info[7].fn. On a fault inside the window, decode
  * and emulate the one load/store and return 0 (handled); otherwise chain to
@@ -381,12 +563,24 @@ static int trap_fault_one(unsigned long addr, unsigned int fsr,
 	enum arm_emu_status st;
 	void __iomem *access;
 	u32 insn;
+	const struct mregion *m = NULL;
+	phys_addr_t phys = 0;
 	int i;
 
+	if (READ_ONCE(m_active) && !region_owns(r, addr)) {
+		m = m_find(addr);
+		if (m) {
+			phys = m->phys + (addr - m->base);
+			access = (char __iomem *)scan_alias + (phys - scan_phys);
+			goto emulate;
+		}
+	}
 	if (!region_owns(r, addr)) {
 		atomic_inc(&n_foreign);
 		return orig_fault_fn(addr, fsr, regs);
 	}
+	access = (char __iomem *)r->alias + (addr - r->base);
+emulate:
 
 	/* A32 only: the faulting instruction is one 32-bit word at the pc. */
 	insn = *(const u32 *)regs->ARM_pc;
@@ -394,7 +588,6 @@ static int trap_fault_one(unsigned long addr, unsigned int fsr,
 		er.r[i] = regs->uregs[i];
 	er.cpsr = regs->ARM_cpsr;
 
-	access = (char __iomem *)r->alias + (addr - r->base);
 	st = arm_mmio_emulate_one(&er, insn, addr, access, &res);
 	if (st != ARM_MMIO_OK) {
 		switch (st) {
@@ -410,6 +603,12 @@ static int trap_fault_one(unsigned long addr, unsigned int fsr,
 	for (i = 0; i < 16; i++)
 		regs->uregs[i] = er.r[i];
 
+	if (m) {
+		log_rec(res.is_write ? OP_MMIO_W : OP_MMIO_R, (u32)phys,
+			res.value, res.width | MMIO_AUX_DEV_OFFSET | MMIO_AUX_PHYS);
+		atomic_inc(&n_emulated);
+		return 0;
+	}
 	log_rec(res.is_write ? OP_MMIO_W : OP_MMIO_R,
 		(u32)(addr - r->base), res.value,
 		res.width | MMIO_AUX_DEV_OFFSET);
@@ -490,7 +689,10 @@ static void region_open(void)
  * overflow stop opens it. */
 static void overflow_work_fn(struct work_struct *w)
 {
-	region_open();
+	if (multi_mode())
+		m_open();
+	else
+		region_open();
 	pr_warn("wl_mmio_trap: ring overflowed, window opened and tracing stopped (stop_on_full=1)\n");
 }
 
@@ -825,10 +1027,19 @@ static ssize_t proc_write(struct file *f, const char __user *buf, size_t count,
 		cmd[n - 1] = 0;
 
 	if (!strcmp(cmd, "on")) {
-		region_close();
+		if (multi_mode())
+			m_close();
+		else
+			region_close();
 	} else if (!strcmp(cmd, "off")) {
-		region_open();
+		if (multi_mode())
+			m_open();
+		else
+			region_open();
 	} else if (!strcmp(cmd, "status")) {
+		if (multi_mode())
+			pr_info("wl_mmio_trap: multi: %d regions, %s\n",
+				n_mreg, m_closed ? "trapping" : "open");
 		pr_info("wl_mmio_trap: %s, emulated=%d dd=%d foreign=%d not-ls=%d mismatch=%d cond=%d drops=%d\n",
 			live.win && mmio_pte_is_closed(live.win) ? "trapping" : "open",
 			atomic_read(&n_emulated), atomic_read(&n_dd),
@@ -910,7 +1121,22 @@ static int __init wmt_init(void)
 	atomic_set(&n_emulated, 0);
 	atomic_set(&n_dd, 0);
 
-	err = arm_window();
+	if (multi_mode()) {
+		scan_alias = ioremap(scan_phys, scan_len);
+		if (!scan_alias) {
+			pr_err("wl_mmio_trap: ioremap of the scan alias failed\n");
+			err = -ENOMEM;
+		} else {
+			err = 0;
+			if (autoarm)
+				m_close();
+			else
+				pr_info("wl_mmio_trap: multi %08lx +%lx, waiting for 'on'\n",
+					scan_phys, scan_len);
+		}
+	} else {
+		err = arm_window();
+	}
 	if (err) {
 		/* Unlike the MIPS build's ioremap watch, this version does
 		 * not sit on wl's ioremap call: load it once wl is up. */
@@ -929,10 +1155,18 @@ static void __exit wmt_exit(void)
 {
 	WRITE_ONCE(unloading, true);
 	region_open();
+	if (multi_mode())
+		m_open();
 	give_slot_back();
 	smp_mb();		/* the slot back before the count is read */
 	wait_handlers();
 	disarm_window();
+	if (multi_mode()) {
+		m_release_all();
+		if (scan_alias)
+			iounmap(scan_alias);
+		scan_alias = NULL;
+	}
 	flush_work(&overflow_work);
 	remove_proc_entry(PROC_NAME, NULL);
 	vfree(fifo_buf);
