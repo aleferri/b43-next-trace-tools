@@ -101,6 +101,11 @@ static ulong scan_len;
 module_param(scan_len, ulong, 0444);
 MODULE_PARM_DESC(scan_len, "multi mode: length of the scanned physical range");
 
+static ulong skip_off, skip_len;
+module_param(skip_off, ulong, 0444);
+MODULE_PARM_DESC(skip_off, "multi mode: offset in every 16 MB window that is not trapped (e.g. VASIP memory, written with stm)");
+module_param(skip_len, ulong, 0444);
+
 static ulong fsr_info_fn7;
 module_param(fsr_info_fn7, ulong, 0444);
 MODULE_PARM_DESC(fsr_info_fn7, "address of fsr_info[7].fn, for a kernel without KALLSYMS_ALL (from System.map)");
@@ -414,7 +419,32 @@ static void m_release_all(void)
 	n_mreg = 0;
 }
 
+static void m_add_one(unsigned long va, unsigned long pfn, unsigned int n);
+
+static bool m_skip_pfn(unsigned long pfn)
+{
+	unsigned long off = (pfn << PAGE_SHIFT) & 0xffffff;
+
+	return skip_len && off >= skip_off && off < skip_off + skip_len;
+}
+
+/* add a run of pages, leaving out the skip window */
 static void m_add(unsigned long va, unsigned long pfn, unsigned int n)
+{
+	unsigned int i = 0, start;
+
+	while (i < n) {
+		while (i < n && m_skip_pfn(pfn + i))
+			i++;
+		start = i;
+		while (i < n && !m_skip_pfn(pfn + i))
+			i++;
+		if (i > start)
+			m_add_one(va + start * PAGE_SIZE, pfn + start, i - start);
+	}
+}
+
+static void m_add_one(unsigned long va, unsigned long pfn, unsigned int n)
 {
 	struct mmio_window *w;
 
