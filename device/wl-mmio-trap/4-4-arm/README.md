@@ -254,6 +254,39 @@ DMA before the index write, so it is there by the time this runs, but that
 ordering is assumed from how a DMA driver must behave, not read from the
 blob.
 
+## SoC cores without a BAR (BCM6755, kernel 4.1)
+
+On the RT-AX56U (BCM6755, Cortex-A7, ASUS kernel 4.1.52) the two d11
+slices sit on an embedded backplane, at `0x85000000` and `0x86000000`
+(16 MB each). The vendor `hnd` code ioremaps every core on its own and `wl`
+maps the whole window again, so `win_phys=` finds only one of many
+mappings. The multi region mode traps all of them:
+
+- `scan_phys=`/`scan_len=`: on `on` every kernel mapping into the range is
+  closed; records carry the physical address, with `0x400` set in `aux`.
+- `ioremap_hook=`/`iounmap_hook=`: addresses of `arch_ioremap_caller` and
+  `arch_iounmap`; `ioremap_expect=`/`iounmap_expect=` are the values they
+  must hold. A mapping made during the attach is trapped before `ioremap`
+  returns.
+- `skip_off=`/`skip_len=`: a range in each 16 MB window that is not
+  trapped. `wl` writes the VASIP memory (`0x400000`-`0x7fffff`) with `stm`,
+  which the emulator does not do.
+
+The cold attach trace on the RT-AX56U (addresses from its `System.map`):
+
+```sh
+insmod wl_mmio_trap.ko autoarm=1 scan_phys=0x85000000 scan_len=0x2000000 \
+  fsr_info_fn7=0xc062cfd4 init_mm_addr=0xc06311b8 fifo_recs=2097152 \
+  ioremap_hook=0xc062d37c iounmap_hook=0xc062d370 \
+  ioremap_expect=0xc0029b20 iounmap_expect=0xc00297dc \
+  skip_off=0x400000 skip_len=0x400000
+```
+
+Built against `kernel/linux-4.1` of the ASUS GPL tarball with
+`config_base.6a.47622` as `.config` (`make ... BUILD_NAME=RT-AX56U
+olddefconfig modules_prepare`, then the module with `M=`). The 4.4 code
+needed no other change for 4.1.
+
 ## Not yet here
 
 - **Thumb.** The emulator decodes A32. A Thumb faulting instruction is
