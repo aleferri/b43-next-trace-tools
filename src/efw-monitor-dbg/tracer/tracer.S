@@ -42,6 +42,17 @@
  * The ring never overwrites. With p_block 0 a record that finds it full is
  * dropped; otherwise the tracer polls tail up to p_block times, with IRQ and
  * FIQ masked, before it drops. The host advances tail.
+ *
+ * Overrides: p_ovr holds up to four rules that change the value a load gives
+ * the firmware. A rule matches a single-register load from its address, and
+ * if it has a select address, only while the last value seen there (load or
+ * store), ANDed with its mask, equals its select value: the address/data
+ * pairs of the radio and PHY registers. The first rule that matches sets
+ * R[Rt] = ((R[Rt] + add) & keep) | or before the code resumes. The record
+ * holds the new value; an override record follows it, PC 0xfffffffe:
+ * +4 address   +8 the value the load really gave   +12 the new value
+ * +16 the rule's number. The ring header counts every override; a gap record's
+ * +16 says how many of the accesses it stands for had one.
  */
 	.syntax unified
 	.cpu cortex-a7
@@ -56,16 +67,30 @@
 	.equ P_WATCH,		24	/* 4 x { DBGWVRn, DBGWCRn }, as the .irp below */
 	.equ P_SKIP_SEL,	56
 	.equ P_BLOCK,		60
-	.equ S_PC,		64
-	.equ S_ADDR,		68
-	.equ S_INSN,		72
-	.equ S_RT,		76
-	.equ S_RT2,		80
-	.equ S_BP,		84
-	.equ S_IF,		88
-	.equ S_OBJSEL,		92
-	.equ S_PDROP,		96
-	.equ S_PSKIP,		100
+	.equ P_OVR,		64	/* 4 rules of 8 words, as O_* below */
+	.equ P_OVR_END,		192
+	.equ S_PC,		192
+	.equ S_ADDR,		196
+	.equ S_INSN,		200
+	.equ S_RT,		204
+	.equ S_RT2,		208
+	.equ S_BP,		212
+	.equ S_IF,		216
+	.equ S_OBJSEL,		220
+	.equ S_PDROP,		224
+	.equ S_PSKIP,		228
+	.equ S_REAL,		232
+	.equ S_OVR,		236
+	.equ S_POVR,		240
+
+	.equ O_ADDR,		0	/* the load's address; 0 ends the table */
+	.equ O_SEL,		4	/* select address, 0 for none */
+	.equ O_SELMASK,		8
+	.equ O_SELVAL,		12
+	.equ O_KEEP,		16
+	.equ O_ADD,		20
+	.equ O_OR,		24
+	.equ O_LATCH,		28	/* last value seen at O_SEL */
 
 	.equ R_MAGIC,		0
 	.equ R_HEAD,		4
@@ -78,18 +103,20 @@
 	.equ R_SKIPPED,		32
 	.equ R_WAITS,		36
 	.equ R_WAITMAX,		40
+	.equ R_OVERRIDES,	44
 	.equ R_RECORDS,		48
 
 	.equ OBJ_ADDR,		0x160	/* d11's object window: select and address */
 	.equ OBJ_DATA,		0x164	/* its data port, 0x164-0x167 */
 	.equ GAP,		0xffffffff
+	.equ OVR,		0xfffffffe
 
 	.section .start, "ax"
 	.global _start
 _start:
 	.global params, p_ring, p_ring_mask
 	.global p_orig_dabt, p_orig_pabt, p_fw_entry, p_watch, p_watch_end
-	.global p_skip_sel, p_block
+	.global p_skip_sel, p_block, p_ovr, p_ovr_end
 params:		.word 0x324d4645	/* 'EFM2'; the patcher fills the rest */
 p_ring:		.word 0			/* ring header, absolute */
 p_ring_mask:	.word 0			/* records - 1 */
@@ -100,6 +127,8 @@ p_watch:	.space 4 * 8		/* DBGWVRn, DBGWCRn; DBGWCRn 0 leaves it unused */
 p_watch_end:
 p_skip_sel:	.word 0			/* object selects whose data port is skipped */
 p_block:	.word 0			/* polls of a full ring before a drop, 0: none */
+p_ovr:		.space 4 * 32		/* override rules, as O_*; O_ADDR 0 ends them */
+p_ovr_end:
 		.word 0			/* S_PC   access in flight */
 		.word 0			/* S_ADDR */
 		.word 0			/* S_INSN */
@@ -110,6 +139,9 @@ p_block:	.word 0			/* polls of a full ring before a drop, 0: none */
 		.word 0			/* S_OBJSEL  last value seen at d11+0x160 */
 		.word 0			/* S_PDROP   dropped since the last record */
 		.word 0			/* S_PSKIP   skipped since the last record */
+		.word 0			/* S_REAL    the value the access left in R[Rt] */
+		.word 0			/* S_OVR     rule number + 1 that replaced it, 0: none */
+		.word 0			/* S_POVR    overridden, not recorded, since the last record */
 
 	.align 3
 	.space 128
@@ -133,8 +165,17 @@ tramp:
 	str	r0, [r7, #S_BP]
 	str	r0, [r7, #S_PDROP]
 	str	r0, [r7, #S_PSKIP]
+	str	r0, [r7, #S_POVR]
 	mvn	r1, #0			/* no select seen yet: none is skipped */
 	str	r1, [r7, #S_OBJSEL]
+	add	r1, r7, #P_OVR		/* no select seen yet: no latch matches */
+	add	r2, r7, #P_OVR_END
+1:	ldr	r0, [r1, #O_SELVAL]
+	mvns	r0, r0
+	str	r0, [r1, #O_LATCH]
+	adds	r1, r1, #32
+	cmp	r1, r2
+	blo	1b
 	mcr	p14, 0, r0, c0, c0, 5	/* DBGBCR0 off */
 	.irp	i, 0, 1, 2, 3		/* the A7 has four watchpoints */
 	ldr	r0, [r7, #P_WATCH + 8 * \i]
@@ -156,6 +197,7 @@ tramp:
 	str	r0, [r1, #R_SKIPPED]
 	str	r0, [r1, #R_WAITS]
 	str	r0, [r1, #R_WAITMAX]
+	str	r0, [r1, #R_OVERRIDES]
 	ldr	r0, [r7, #P_RING_MASK]
 	str	r0, [r1, #R_MASK]
 	mrc	p14, 0, r0, c0, c2, 2	/* did MDBGen stick */
@@ -306,6 +348,113 @@ pabt:
 	movhi	r8, #0
 
 	ldr	r6, [r7, #P_RING]
+	str	r4, [r7, #S_REAL]
+	movs	r0, #0
+	str	r0, [r7, #S_OVR]
+
+	/* Overrides. The first rule that matches changes r4 and the stacked
+	 * R[Rt]; then every rule that watches this address as its select
+	 * notes the real value. r9: the rule */
+	ldr	r0, [r7, #S_ADDR]
+	add	r9, r7, #P_OVR
+.Lovr_rule:
+	ldr	r1, [r9, #O_ADDR]
+	cmp	r1, #0
+	beq	.Lovr_end
+	cmp	r1, r0
+	bne	.Lovr_latch
+	ldr	r1, [r7, #S_OVR]
+	cmp	r1, #0
+	bne	.Lovr_latch		/* an earlier rule replaced it */
+	ldr	r1, [r9, #O_SEL]
+	cmp	r1, #0
+	beq	1f
+	ldr	r1, [r9, #O_LATCH]
+	ldr	r2, [r9, #O_SELMASK]
+	ands	r1, r1, r2
+	ldr	r2, [r9, #O_SELVAL]
+	cmp	r1, r2
+	bne	.Lovr_latch
+1:	ldr	r3, [r7, #S_RT]
+	cmp	r3, #12
+	bhi	.Lovr_latch
+
+	/* Only a load of one register, as the host decodes it: a store's
+	 * register must stay as it is */
+	ldr	r1, [r7, #S_PC]
+	ldr	r2, [r7, #S_INSN]
+	tst	r1, #1
+	beq	.Lovr_arm
+	uxth	r1, r2
+	cmp	r1, #0xe800
+	bhs	.Lovr_t32
+	and	r2, r1, #0xf800
+	cmp	r2, #0x6800		/* LDR, LDRB, LDRH immediate */
+	beq	.Lovr_apply
+	cmp	r2, #0x7800
+	beq	.Lovr_apply
+	cmp	r2, #0x8800
+	beq	.Lovr_apply
+	lsrs	r2, r1, #12
+	cmp	r2, #5
+	bne	.Lovr_latch
+	ubfx	r2, r1, #9, #3		/* STR STRH STRB LDRSB LDR LDRH LDRB LDRSH */
+	cmp	r2, #3
+	bhs	.Lovr_apply
+	b	.Lovr_latch
+.Lovr_t32:
+	lsrs	r2, r1, #9
+	cmp	r2, #0x7c		/* 1111 100x: load/store single */
+	bne	.Lovr_latch
+	tst	r1, #0x10		/* L */
+	bne	.Lovr_apply
+	b	.Lovr_latch
+.Lovr_arm:
+	and	r1, r2, #0x0c100000
+	cmp	r1, #0x04100000		/* LDR, LDRB */
+	bne	2f
+	tst	r2, #0x02000000
+	beq	.Lovr_apply
+	tst	r2, #0x10		/* bits 25 and 4: a media instruction */
+	beq	.Lovr_apply
+	b	.Lovr_latch
+2:	movw	r5, #0x0090
+	movt	r5, #0x0e10
+	ands	r1, r2, r5
+	movw	r5, #0x0090
+	movt	r5, #0x0010
+	cmp	r1, r5			/* LDRH, LDRSB, LDRSH ... */
+	bne	.Lovr_latch
+	tst	r2, #0x60		/* ... not a multiply or SWP */
+	beq	.Lovr_latch
+
+.Lovr_apply:
+	ldr	r1, [r9, #O_ADD]
+	add	r4, r4, r1
+	ldr	r1, [r9, #O_KEEP]
+	and	r4, r4, r1
+	ldr	r1, [r9, #O_OR]
+	orr	r4, r4, r1
+	str	r4, [sp, r3, lsl #2]	/* what the interrupted code gets */
+	sub	r1, r9, r7
+	sub	r1, r1, #P_OVR
+	lsrs	r1, r1, #5
+	adds	r1, r1, #1
+	str	r1, [r7, #S_OVR]
+	ldr	r1, [r6, #R_OVERRIDES]
+	adds	r1, r1, #1
+	str	r1, [r6, #R_OVERRIDES]
+.Lovr_latch:
+	ldr	r1, [r9, #O_SEL]
+	cmp	r1, r0
+	bne	3f
+	ldr	r1, [r7, #S_REAL]
+	str	r1, [r9, #O_LATCH]
+3:	adds	r9, r9, #32
+	add	r1, r7, #P_OVR_END
+	cmp	r9, r1
+	blo	.Lovr_rule
+.Lovr_end:
 
 	/* Skip the object window's data port while the select is one of
 	 * p_skip_sel's; the select is noted at .Lpabt_done */
@@ -328,9 +477,10 @@ pabt:
 	ldr	r0, [r6, #R_SKIPPED]
 	adds	r0, r0, #1
 	str	r0, [r6, #R_SKIPPED]
-	b	.Lpabt_done
+	b	.Lpabt_lost
 
-	/* r5: the slots needed, one more for a gap record before this one */
+	/* r5: the slots needed, one more for a gap record before this one
+	 * and one more for an override record after it */
 .Lpabt_record:
 	ldr	r0, [r7, #S_PDROP]
 	ldr	r1, [r7, #S_PSKIP]
@@ -338,6 +488,10 @@ pabt:
 	ite	eq
 	moveq	r5, #1
 	movne	r5, #2
+	ldr	r0, [r7, #S_OVR]
+	cmp	r0, #0
+	it	ne
+	addne	r5, r5, #1
 	ldr	r3, [r7, #P_RING_MASK]
 	adds	r3, r3, #1		/* capacity */
 	ldr	r9, [r7, #P_BLOCK]
@@ -362,45 +516,71 @@ pabt:
 	ldr	r0, [r6, #R_DROPPED]
 	adds	r0, r0, #1
 	str	r0, [r6, #R_DROPPED]
+.Lpabt_lost:				/* dropped or skipped: count its override */
+	ldr	r0, [r7, #S_OVR]
+	cmp	r0, #0
+	beq	.Lpabt_done
+	ldr	r0, [r7, #S_POVR]
+	adds	r0, r0, #1
+	str	r0, [r7, #S_POVR]
 	b	.Lpabt_done
+
+/* r2 = the address of slot r1; r3 holds the ring mask */
+	.macro	slot
+	and	r2, r1, r3
+	add	r2, r2, r2, lsl #2	/* 20-byte records */
+	add	r2, r6, r2, lsl #2
+	add	r2, r2, #R_RECORDS
+	.endm
 
 .Lpabt_fits:
 	waited
 	ldr	r3, [r7, #P_RING_MASK]
-	cmp	r5, #2
-	bne	2f
-	and	r2, r1, r3		/* the gap record */
-	add	r2, r2, r2, lsl #2
-	add	r2, r6, r2, lsl #2
-	add	r2, r2, #R_RECORDS
+	ldr	r0, [r7, #S_PDROP]
+	ldr	r2, [r7, #S_PSKIP]
+	orrs	r0, r0, r2
+	beq	2f
+	slot				/* the gap record */
 	mvn	r0, #0			/* GAP */
 	ldr	r9, [r7, #S_PDROP]
 	ldr	r10, [r7, #S_PSKIP]
 	ldr	r11, [r7, #S_OBJSEL]
-	mov	r12, #0
+	ldr	r12, [r7, #S_POVR]
 	stm	r2, {r0, r9, r10, r11, r12}
+	mov	r12, #0
 	str	r12, [r7, #S_PDROP]
 	str	r12, [r7, #S_PSKIP]
+	str	r12, [r7, #S_POVR]
 	adds	r1, r1, #1
-2:	and	r2, r1, r3
-	add	r2, r2, r2, lsl #2	/* 20-byte records */
-	add	r2, r6, r2, lsl #2
-	add	r2, r2, #R_RECORDS
+2:	slot
 	ldr	r0, [r7, #S_PC]
 	ldr	r3, [r7, #S_ADDR]
 	ldr	r5, [r7, #S_INSN]
 	stm	r2, {r0, r3, r4, r5, r8}
-	dsb
 	adds	r1, r1, #1
-	str	r1, [r6, #R_HEAD]	/* both records at once */
+	ldr	r12, [r7, #S_OVR]
+	cmp	r12, #0
+	beq	3f
+	ldr	r3, [r7, #P_RING_MASK]
+	slot				/* the override record */
+	mvn	r0, #1			/* OVR */
+	ldr	r9, [r7, #S_ADDR]
+	ldr	r10, [r7, #S_REAL]
+	mov	r11, r4
+	sub	r12, r12, #1
+	stm	r2, {r0, r9, r10, r11, r12}
+	adds	r1, r1, #1
+3:	dsb
+	str	r1, [r6, #R_HEAD]	/* all the records at once */
 
 .Lpabt_done:
 	ldr	r0, [r7, #S_ADDR]	/* the select, once a gap before it has it */
 	ldr	r1, [r7, #P_WATCH]
 	subs	r0, r0, r1
 	cmp	r0, #OBJ_ADDR
-	it	eq
-	streq	r4, [r7, #S_OBJSEL]
+	itt	eq
+	ldreq	r0, [r7, #S_REAL]
+	streq	r0, [r7, #S_OBJSEL]
 	movs	r0, #0
 	str	r0, [r6, #R_STEP]
 	str	r0, [r7, #S_BP]
