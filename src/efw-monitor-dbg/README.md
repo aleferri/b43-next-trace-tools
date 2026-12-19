@@ -33,13 +33,14 @@ The handler steps over the access:
 | | |
 |---|---|
 | Data Abort | note PC, DFAR, the instruction, Rt and Rt2; disarm the watchpoints; set breakpoint 0 on the next instruction; return to the access with IRQ and FIQ masked, so it runs for real and nothing else runs before the breakpoint |
-| Prefetch Abort | if it is our breakpoint, `R[Rt]` and `R[Rt2]` now hold the values stored or loaded: append the record, disarm the breakpoint, restore the interrupted code's IRQ/FIQ masks, re-arm the watchpoints, resume. Any other Prefetch Abort (a `BKPT`, a real fault) goes to the firmware's handler |
+| Prefetch Abort | if it is our breakpoint, `R[Rt]` and `R[Rt2]` now hold the values stored or loaded: apply an override (see below), append the record, disarm the breakpoint, restore the interrupted code's IRQ/FIQ masks, re-arm the watchpoints, resume. Any other Prefetch Abort (a `BKPT`, a real fault) goes to the firmware's handler |
 
 Two exceptions per access, and the only decoding on the core is where `Rt`
-and `Rt2` are. Breakpoint debug events are generated whether or not the
-instruction passes its condition code, so the step completes inside IT blocks
-too; ARM and Thumb code are both handled. The one access it cannot step is a
-load that writes PC, which never targets device registers.
+and `Rt2` are, and for an override whether the access is a load. Breakpoint
+debug events are generated whether or not the instruction passes its condition
+code, so the step completes inside IT blocks too; ARM and Thumb code are both
+handled. The one access it cannot step is a load that writes PC, which never
+targets device registers.
 
 `DFAR` carries the address — measured valid on this A7 r0p5, despite ARMv7
 leaving it UNKNOWN in general.
@@ -54,8 +55,8 @@ literal (image +0xe6f34); the patcher raises it to the end of the ring.
 ```
 0x311984  X, old heap start; the image's post-link trailer, left as is
 0x311b00  tracer blob
-0x311f20  ring header, then 8192 records of 20 bytes (160 KiB)
-0x339f50  new heap start, about 1 MiB of heap left below the top of RAM
+0x312180  ring header, then 8192 records of 20 bytes (160 KiB)
+0x33a1b0  new heap start, about 1 MiB of heap left below the top of RAM
 ```
 
 The heap literal is per image. `patch_fw.py` knows images by their FWID and
@@ -100,6 +101,33 @@ it polls the tail up to POLLS times, with IRQ and FIQ masked, before it drops
 the record. The firmware is stopped meanwhile, so its timeouts see the wait;
 `status` says how many waits there were and the longest one, in polls.
 
+`--override SPEC` changes the value that a load gives the firmware, for
+example to sweep a calibration result. SPEC is `key=value` pairs separated by
+commas; addresses may be written `d11+OFF`:
+
+| | |
+|---|---|
+| `addr=` | the load's address; it must be in a watched window |
+| `sel=`, `selval=`, `selmask=` | only while the last value seen at `sel` (written or read), ANDed with `selmask` (default 0xffffffff), equals `selval`: the address register of an address/data pair. A halfword store leaves the register's high bits as they were, so give `selmask=0xffff` for a 16-bit select |
+| `add=K` | give the real value plus K (K may be negative) |
+| `set=V`, `mask=M` | give V in the bits of M (default: all), the real value in the others |
+| `bits=` | the load's size, 8, 16 or 32 (default 32): the result is cut to it |
+
+Up to four rules; the first that matches applies. Only loads of one register
+are changed (LDR, LDRH, LDRB, LDRSH, LDRSB); stores, LDRD and LDM never.
+Radio register 0x87f read 40 lower, on the 4366 (select d11+0x3d8, data
+d11+0x3da):
+
+```sh
+tools/patch_fw.py orig.bin traced.bin \
+  --override addr=d11+0x3da,sel=d11+0x3d8,selmask=0xffff,selval=0x87f,add=-40,bits=16
+```
+
+The rules are in the image, so each set of values is its own image, and they
+apply from the firmware's first instruction. Use `--block`: an override is
+applied even when its record is dropped, and then only the gap's count says
+so.
+
 ### Serve it from /tmp
 
 The kernel looks for firmware in `firmware_class`'s custom path before
@@ -132,7 +160,7 @@ On the router, where brcmfmac is already loaded since boot:
 wifi down
 rmmod brcmfmac_bca      # if lsmod lists it: it holds brcmfmac
 rmmod brcmfmac
-insmod efw_monitor_dbg ring=0x311f20 d11=0x18001000
+insmod efw_monitor_dbg ring=0x312180 d11=0x18001000
 cat /sys/kernel/debug/efw_monitor_dbg/trace | nc PC_IP 5000 &
 modprobe brcmfmac
 wifi up
@@ -176,9 +204,21 @@ line
 # gap: 2538 dropped, 0 skipped, object select 00010000
 ```
 
-that stands exactly where they were, with the object select in force then.
+that stands exactly where they were, with the object select in force then,
+and `, N overridden` at the end if overrides changed some of them.
 The gap takes a slot of the ring, so `seq`, the slot's number, jumps by one
 there.
+
+A load that an override changed shows the value the firmware got, and the
+line after it says what the chip gave:
+
+```
+0000176b 0022e534 T d11+3da  R2 000017aa r1  f8b3 13da
+# override: rule 0, d11+3da real 000017d2, given 000017aa
+```
+
+Like the gap, it takes a slot, so `seq` jumps by one. `status` counts the
+overrides.
 
 Traces taken before the gap records (ring magic `EFWM`) say `# dropped N
 records, ring full` when the reader noticed the drops, not where they were:
@@ -288,4 +328,4 @@ with `tracer/build.sh` (`CROSS=` to point at another binutils); `patch_fw.py`
 takes the entry points, the parameter block's layout and the number of
 watchpoints from the offsets file. `tracer/emu_test.py` runs the blob's
 handlers under the unicorn emulator (`pip install unicorn`), access by
-access, and checks the ring: records, gaps, skips and waits.
+access, and checks the ring: records, gaps, skips, waits and overrides.
