@@ -23,7 +23,9 @@ Eight capture formats, the same device traffic:
                   prints them: backplane addresses, so the core of each one
                   is known (d11 at --d11, chipcommon at the enumeration
                   base, any other as CORE.*). The ts column is the record's
-                  seq, the trace has no time; a gap record is a MARK.
+                  seq, the trace has no time; a gap record is a MARK, and
+                  so is an override record: the load before it gave the
+                  firmware the value printed, not the one the chip read.
 
 The trace is the raw MMIO traffic on BAR0 (16 KiB, PCIe gen2 layout):
 
@@ -334,7 +336,7 @@ def parse_qemu_vfio(path):
 EFW_LINE = re.compile(
     r"^([0-9a-f]{8}) [0-9a-f]{8} [TA] (d11\+([0-9a-f]+)|([0-9a-f]{8}))\s+"
     r"([RW?])([1248*?]) (\S+)")
-EFW_GAP = re.compile(r"^# gap: (.*)$")
+EFW_GAP = re.compile(r"^# (gap|override): (.*)$")
 
 
 def parse_efw(path, d11=0x18001000):
@@ -346,7 +348,7 @@ def parse_efw(path, d11=0x18001000):
     for line in open(path):
         m = EFW_GAP.match(line)
         if m:
-            yield Op(seq, "M", 0, 0, "gap: " + m[1])
+            yield Op(seq, "M", 0, 0, m[1] + ": " + m[2])
             continue
         m = EFW_LINE.match(line)
         if not m:
