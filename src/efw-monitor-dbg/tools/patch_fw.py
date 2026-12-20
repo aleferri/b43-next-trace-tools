@@ -19,6 +19,11 @@ another one, find the word with --heap-literal (file offset of the literal
 loaded into r0 just before the call to hnd_arena_init).
 
   ./patch_fw.py brcmfmac4366c-pcie.bin traced.bin --d11 0x18001000
+
+--override changes the value that a load gives the firmware, for example
+radio register 0x87f (select d11+0x3d8, data d11+0x3da) read 40 higher:
+
+  --override addr=d11+0x3da,sel=d11+0x3d8,selmask=0xffff,selval=0x87f,add=40,bits=16
 """
 import argparse, os, re, struct, sys
 
@@ -43,7 +48,7 @@ def read_offsets(path):
     off = dict(l.split("=", 1) for l in text.split() if "=" in l)
     need = ("tramp", "dabt", "pabt", "p_watch", "p_watch_end", "p_ring",
             "p_ring_mask", "p_orig_dabt", "p_orig_pabt", "p_fw_entry",
-            "p_skip_sel", "p_block")
+            "p_skip_sel", "p_block", "p_ovr", "p_ovr_end")
     try:
         return {k: int(off[k], 0) for k in need}
     except KeyError as e:
@@ -81,6 +86,52 @@ def window(s):
     """BASE[:BITS] for --watch, BITS defaulting to 12."""
     base, _, bits = s.partition(":")
     return int(base, 0), int(bits, 0) if bits else 12
+
+
+def override(spec, d11):
+    """--override key=value,...: the rule words, as tracer.S's O_* lay them
+    out (addr, sel, selmask, selval, keep, add, or), and a description."""
+    def num(v):
+        if v.startswith("d11+"):
+            return d11 + int(v[4:], 0)
+        return int(v, 0)
+
+    try:
+        kv = dict(item.split("=", 1) for item in spec.split(","))
+        kv = {k: num(v) for k, v in kv.items()}
+    except ValueError:
+        sys.exit("--override %s: give key=value pairs, separated by commas" % spec)
+    unknown = set(kv) - {"addr", "sel", "selmask", "selval", "set", "mask",
+                         "add", "bits"}
+    if unknown:
+        sys.exit("--override %s: unknown key %s" % (spec, ", ".join(sorted(unknown))))
+    if "addr" not in kv or ("set" in kv) == ("add" in kv):
+        sys.exit("--override %s: needs addr= and one of set= or add=" % spec)
+    if ("selval" in kv or "selmask" in kv) and "sel" not in kv:
+        sys.exit("--override %s: selval= and selmask= need sel=" % spec)
+    if "mask" in kv and "set" not in kv:
+        sys.exit("--override %s: mask= goes with set=" % spec)
+    bits = kv.get("bits", 32)
+    if bits not in (8, 16, 32):
+        sys.exit("--override %s: bits= is 8, 16 or 32" % spec)
+    width = (1 << bits) - 1
+    sel = kv.get("sel", 0)
+    selmask = kv.get("selmask", 0xFFFFFFFF) if sel else 0
+    selval = kv.get("selval", 0) if sel else 0
+    if selval & ~selmask:
+        sys.exit("--override %s: selval has bits outside selmask" % spec)
+    if "add" in kv:
+        keep, add, orr = width, kv["add"] & 0xFFFFFFFF, 0
+        what = "add %d" % kv["add"]
+    else:
+        mask = kv.get("mask", width)
+        if kv["set"] & ~mask or mask & ~width:
+            sys.exit("--override %s: set= and mask= must fit in mask and bits" % spec)
+        keep, add, orr = width & ~mask, 0, kv["set"]
+        what = "set %#x" % kv["set"] + (" in %#x" % mask if mask != width else "")
+    when = " while [%#010x] & %#x == %#x" % (sel, selmask, selval) if sel else ""
+    desc = "%#010x%s: %s, %d bits" % (kv["addr"], when, what, bits)
+    return (kv["addr"], sel, selmask, selval, keep, add, orr), desc
 
 
 def word(buf, off):
@@ -139,6 +190,15 @@ def main():
                     help="on a full ring, poll the host's tail up to POLLS "
                          "times, with interrupts masked, before dropping "
                          "(default 0: drop at once)")
+    ap.add_argument("--override", action="append", default=[], metavar="SPEC",
+                    help="change the value a load from addr= gives the "
+                         "firmware; SPEC is key=value pairs, separated by "
+                         "commas: addr=, sel= with selval= and selmask= "
+                         "(default 0xffffffff; 0xffff for a halfword "
+                         "select), then add=K, or set=V with mask=M, and "
+                         "bits= (8, 16 or 32, default 32), the load's size. "
+                         "Addresses may be d11+OFF. Repeat for each rule; "
+                         "the first that matches applies")
     ap.add_argument("--rambase", type=lambda x: int(x, 0), default=RAMBASE)
     ap.add_argument("--heap-literal", type=lambda x: int(x, 0), default=None,
                     help="file offset of the heap-base literal, for an image "
@@ -165,6 +225,14 @@ def main():
     slots = (off["p_watch_end"] - off["p_watch"]) // 8
     if len(watches) > slots:
         sys.exit("%d windows, but the tracer has %d watchpoints" % (len(watches), slots))
+    rules = [override(spec, a.d11) for spec in a.override]
+    if len(rules) > (off["p_ovr_end"] - off["p_ovr"]) // 32:
+        sys.exit("%d overrides, but the tracer has room for %d"
+                 % (len(rules), (off["p_ovr_end"] - off["p_ovr"]) // 32))
+    for (addr, sel, *_), desc in rules:
+        for x in (addr, sel) if sel else (addr,):
+            if not any(wb <= x < wb + (1 << bits) for wb, bits in watches):
+                sys.exit("--override %s: %#x is in no watched window" % (desc, x))
     fw = bytearray(open(a.infile, "rb").read())
     blob = bytearray(open(a.blob, "rb").read())
     if word(blob, 0) != MAGIC:
@@ -207,6 +275,8 @@ def main():
     put("p_fw_entry", fw_entry | 1)
     put("p_skip_sel", skip_sel)
     put("p_block", a.block)
+    for i, (words, _) in enumerate(rules):
+        struct.pack_into("<7I", blob, off["p_ovr"] + 32 * i, *words)
 
     orig_len = len(fw)
     fw.extend(b"\x00" * (base - a.rambase - len(fw)))
@@ -236,6 +306,8 @@ def main():
               % ", ".join(str(s) for s in sorted(set(a.skip_sel))))
     print("full ring           %s" % ("poll up to %d times" % a.block
                                       if a.block else "drop"))
+    for i, (_, desc) in enumerate(rules):
+        print("override %d          %s" % (i, desc))
     print("image               %d -> %d bytes" % (orig_len, len(fw)))
     print()
     print("insmod efw_monitor_dbg ring=%#x d11=%#x" % (ring, a.d11))

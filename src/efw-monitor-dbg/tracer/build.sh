@@ -10,7 +10,7 @@ ${CROSS}as -mcpu=cortex-a7 -mthumb tracer.S -o tracer.o
 ${CROSS}ld -T tracer.ld tracer.o -o tracer.elf
 ${CROSS}objcopy -O binary tracer.elf tracer.bin
 ${CROSS}nm tracer.elf | awk '$2=="T" && $3!="_start" { printf "%s=0x%s\n", $3, $1 }' \
-	| sort > tracer.offsets
+	| LC_ALL=C sort > tracer.offsets
 rm -f tracer.o tracer.elf
 cat tracer.offsets
 echo "tracer.bin: $(wc -c < tracer.bin) bytes"

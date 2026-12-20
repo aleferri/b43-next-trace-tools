@@ -9,6 +9,8 @@
  * the tracer waits for the reader as long as the patch told it to, then drops
  * the record; the next record it keeps comes after a gap record, which says
  * how many were dropped there, and how many the patch told it to skip.
+ * When the patch told it to change the value a load gives the firmware, an
+ * override record follows the access's record, with the real value.
  *
  * BAR2 is touched only while the chip can answer. brcmfmac resets it only in
  * probe and remove, which hold the device lock: BAR2 is read with that lock
@@ -18,7 +20,7 @@
  * download opens it once it has started the ARM. The gate is a spinlock held
  * across every BAR2 access, so no reset starts in the middle of one.
  *
- *   insmod efw_monitor_dbg ring=0x311f20 d11=0x18001000   (patch_fw.py prints it)
+ *   insmod efw_monitor_dbg ring=0x312180 d11=0x18001000   (patch_fw.py prints it)
  *   cat /sys/kernel/debug/efw_monitor_dbg/trace | nc PC_IP 5000 &
  *   modprobe brcmfmac            (dhd: dhd=1 above, then load dhd)
  *
@@ -60,11 +62,13 @@
 #define R_SKIPPED	0x20
 #define R_WAITS		0x24
 #define R_WAITMAX	0x28
+#define R_OVERRIDES	0x2c
 #define R_RECORDS	0x30
 #define REC_WORDS	5
 #define REC_BYTES	(REC_WORDS * 4)
 #define MAX_RECORDS	(1u << 20)
-#define GAP_PC		0xffffffffu	/* a gap record: dropped, skipped, select */
+#define GAP_PC		0xffffffffu	/* a gap record: dropped, skipped, select, overridden */
+#define OVR_PC		0xfffffffeu	/* an override record: address, real, new, rule */
 
 #define BATCH		1024	/* records per read() */
 #define CHUNK		64	/* per hold of the chip: with dhd, interrupts are off */
@@ -520,7 +524,15 @@ static void decode_arm(u32 w, struct access *a)
 	}
 }
 
-/* seq pc state addr op value rt insn; a gap record as a comment */
+static void format_addr(char *where, size_t len, u32 addr)
+{
+	if (d11 && addr - d11 < 0x1000)
+		snprintf(where, len, "d11+%03x", addr - d11);
+	else
+		snprintf(where, len, "%08x", addr);
+}
+
+/* seq pc state addr op value rt insn; gap and override records as comments */
 static int format_rec(char *buf, u32 seq, const __le32 *raw)
 {
 	u32 pc = le32_to_cpu(raw[0]), addr = le32_to_cpu(raw[1]);
@@ -530,10 +542,20 @@ static int format_rec(char *buf, u32 seq, const __le32 *raw)
 	char where[16], vbuf[20], rbuf[8], ibuf[12];
 	bool thumb = pc & 1, t32 = thumb && (insn & 0xffff) >= 0xe800;
 
+	if (pc == GAP_PC && val2)
+		return scnprintf(buf, LINE_MAX,
+				 "# gap: %u dropped, %u skipped, object select %08x, %u overridden\n",
+				 addr, val, insn, val2);
 	if (pc == GAP_PC)
 		return scnprintf(buf, LINE_MAX,
 				 "# gap: %u dropped, %u skipped, object select %08x\n",
 				 addr, val, insn);
+	if (pc == OVR_PC) {
+		format_addr(where, sizeof(where), addr);
+		return scnprintf(buf, LINE_MAX,
+				 "# override: rule %u, %s real %08x, given %08x\n",
+				 val2, where, val, insn);
+	}
 	if (!thumb)
 		decode_arm(insn, &a);
 	else if (t32)
@@ -541,10 +563,7 @@ static int format_rec(char *buf, u32 seq, const __le32 *raw)
 	else
 		decode_t16(insn & 0xffff, &a);
 
-	if (d11 && addr - d11 < 0x1000)
-		snprintf(where, sizeof(where), "d11+%03x", addr - d11);
-	else
-		snprintf(where, sizeof(where), "%08x", addr);
+	format_addr(where, sizeof(where), addr);
 
 	if (a.rt < 0 || a.rt > 12 || a.size == '?') {
 		strscpy(vbuf, "--------", sizeof(vbuf));
@@ -669,7 +688,7 @@ static const struct file_operations trace_fops = {
 static int status_show(struct seq_file *m, void *v)
 {
 	u32 magic, head, tail, dropped, mask, step, dscr, auth;
-	u32 skipped, waits, waitmax;
+	u32 skipped, waits, waitmax, overrides;
 	const char *why;
 
 	seq_printf(m, "device   %s\nring     %#x\n", pci_name(t->pdev), ring);
@@ -697,6 +716,7 @@ static int status_show(struct seq_file *m, void *v)
 	skipped = ioread32(t->hdr + R_SKIPPED);
 	waits = ioread32(t->hdr + R_WAITS);
 	waitmax = ioread32(t->hdr + R_WAITMAX);
+	overrides = ioread32(t->hdr + R_OVERRIDES);
 	chip_put();
 	mutex_unlock(&t->lock);
 
@@ -709,6 +729,7 @@ static int status_show(struct seq_file *m, void *v)
 		   head, tail, head - tail, mask + 1, dropped);
 	seq_printf(m, "skipped  %u\nwaits    %u, the longest %u polls\n",
 		   skipped, waits, waitmax);
+	seq_printf(m, "override %u loads given another value\n", overrides);
 	seq_printf(m, "monitor  %s (DBGDSCRext %#010x)\n",
 		   (dscr & BIT(15)) ? "on" : "OFF -- MDBGen did not stick", dscr);
 	seq_printf(m, "debug    invasive NS:%s S:%s (DBGAUTHSTATUS %#010x)\n",

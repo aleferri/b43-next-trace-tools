@@ -4,8 +4,9 @@
 
 CP14/CP15 moves are intercepted: DFSR/IFSR read as a debug event, DFAR as the
 access's address, the debug registers' writes are kept in a dict. Each access
-is a Thumb STR/LDR at a code address; dabt runs with LR = access + 8, then
-pabt with LR = breakpoint + 4 and the registers as the access left them.
+is a Thumb-16, Thumb-32 or ARM load or store at a code address; dabt runs with
+LR = access + 8, then pabt with LR = breakpoint + 4 and the registers as the
+access left them. The registers after pabt are what the firmware resumes with.
 
     tracer/emu_test.py [tracer.bin [tracer.offsets]]
 """
@@ -70,11 +71,15 @@ def hook(uc, addr, size, _):
 uc.hook_add(UC_HOOK_CODE, hook)
 
 
-def setup(skip_sel, block, records):
+def setup(skip_sel, block, records, rules=()):
     for k, v in (("p_ring", RING), ("p_ring_mask", records - 1),
                  ("p_fw_entry", CODE | 1), ("p_skip_sel", skip_sel),
                  ("p_block", block)):
         p32(BASE + OFF[k], v)
+    # rules: (addr, sel, selmask, selval, keep, add, or); the latch is tramp's
+    uc.mem_write(BASE + OFF["p_ovr"], bytes(OFF["p_ovr_end"] - OFF["p_ovr"]))
+    for i, r in enumerate(rules):
+        uc.mem_write(BASE + OFF["p_ovr"] + 32 * i, struct.pack("<7I", *r))
     p32(BASE + OFF["p_watch"], D11)
     p32(BASE + OFF["p_watch"] + 4, 0x0c0001ff)
     uc.mem_write(RING, b"\xee" * (HDR + records * REC))
@@ -83,19 +88,28 @@ def setup(skip_sel, block, records):
     assert r32(RING) == 0x324d4645, hex(r32(RING))
 
 
-def access(code, insn, addr, regs):
-    """One Thumb-16 access insn at code; regs: the registers after it."""
-    uc.mem_write(code, struct.pack("<H", insn))
-    uc.mem_write(code + 2, struct.pack("<H", 0xbf00))
+def access(code, insn, addr, regs, arm=False):
+    """One access insn at code: Thumb-16 if it fits in 16 bits, Thumb-32 as
+    hw1 | hw2 << 16, ARM with arm=True; regs: the registers after it. Returns
+    r0-r12 as the firmware resumes with them."""
+    if arm:
+        uc.mem_write(code, struct.pack("<II", insn, 0xe320f000))
+        nxt, spsr_t = code + 4, 0
+    elif insn > 0xffff:
+        uc.mem_write(code, struct.pack("<IH", insn, 0xbf00))
+        nxt, spsr_t = code + 4, 0x20
+    else:
+        uc.mem_write(code, struct.pack("<HH", insn, 0xbf00))
+        nxt, spsr_t = code + 2, 0x20
     state["dfar"] = addr
-    # Data Abort taken from SVC, Thumb, interrupts enabled
+    # Data Abort taken from SVC, interrupts enabled
     uc.reg_write(UC_ARM_REG_CPSR, 0x17 | 0xc0)
-    uc.reg_write(UC_ARM_REG_SPSR, 0x13 | 0x20)
+    uc.reg_write(UC_ARM_REG_SPSR, 0x13 | spsr_t)
     uc.reg_write(UC_ARM_REG_SP, STACK)
     uc.reg_write(UC_ARM_REG_LR, code + 8)
     uc.emu_start(BASE + OFF["dabt"] | 1, code)
     bp = state["dbg"][(14, 0, 0, 0, 4)]
-    assert bp == (code + 2) & ~3, (hex(bp), hex(code))
+    assert bp == nxt & ~3, (hex(bp), hex(code))
     spsr = uc.reg_read(UC_ARM_REG_CPSR)
     # the access ran; now the breakpoint's Prefetch Abort
     for i, v in enumerate(regs):
@@ -103,8 +117,9 @@ def access(code, insn, addr, regs):
     uc.reg_write(UC_ARM_REG_SPSR, spsr)
     uc.reg_write(UC_ARM_REG_CPSR, 0x17 | 0xc0)
     uc.reg_write(UC_ARM_REG_SP, STACK)
-    uc.reg_write(UC_ARM_REG_LR, code + 2 + 4)
-    uc.emu_start(BASE + OFF["pabt"] | 1, code + 2)
+    uc.reg_write(UC_ARM_REG_LR, nxt + 4)
+    uc.emu_start(BASE + OFF["pabt"] | 1, nxt)
+    return [uc.reg_read(UC_ARM_REG_R0 + i) for i in range(13)]
 
 
 def ring():
@@ -120,6 +135,14 @@ def records(frm, to, n):
 
 STR = lambda rt, rn: 0x6000 | (rn << 3) | rt     # STR Rt, [Rn]
 LDR = lambda rt, rn: 0x6800 | (rn << 3) | rt     # LDR Rt, [Rn]
+STRH = lambda rt, rn: 0x8000 | (rn << 3) | rt    # STRH Rt, [Rn]
+LDRH = lambda rt, rn: 0x8800 | (rn << 3) | rt    # LDRH Rt, [Rn]
+LDRB_R = lambda rt, rn, rm: 0x5c00 | (rm << 6) | (rn << 3) | rt  # LDRB Rt, [Rn, Rm]
+STRB_R = lambda rt, rn, rm: 0x5400 | (rm << 6) | (rn << 3) | rt  # STRB Rt, [Rn, Rm]
+LDRH_W = 0x13daf8b3      # ldrh.w r1, [r3, #0x3da], as the firmware's radio read
+STRH_W = 0x23d8f8a3      # strh.w r2, [r3, #0x3d8]
+LDRH_A = 0xe1d010b0      # ARM ldrh r1, [r0]
+STRH_A = 0xe1c010b0      # ARM strh r1, [r0]
 
 
 def regs(**kw):
@@ -215,5 +238,107 @@ check("gave up: 1 dropped, waitmax 50", dropped == 1 and hdr[10] == 50)
 # 6. The return: IRQ/FIQ masks of the interrupted code restored
 check("CPSR after pabt is SVC, Thumb, interrupts as before",
       uc.reg_read(UC_ARM_REG_CPSR) & 0xff == 0x13 | 0x20)
+
+# 7. Overrides: the RC calibration's radio reads (select at d11+0x3d8, data
+# at d11+0x3da), a rule without a select, and the loads/stores they must miss
+OVR = 0xfffffffe
+RA, RD = D11 + 0x3d8, D11 + 0x3da
+rules = [(RD, RA, 0xffff, 0x87f, 0xffff, -40 & 0xffffffff, 0),  # 0x87f: add -40
+         (RD, RA, 0xffff, 0x87e, 0, 0, 0x1234),           # 0x87e: set 0x1234
+         (D11 + 0x400, 0, 0, 0, 0xffff00ff, 0, 0x5a00),   # bits 15:8 = 0x5a
+         (D11 + 0x3dc, RA, 0xffff, 0, 0, 0, 0xdead)]      # select 0
+setup(skip_sel=0, block=0, records=64, rules=rules)
+c = CODE + 0x200
+r = access(c + 0x30, LDRH(1, 0), D11 + 0x3dc, regs(r0=D11 + 0x3dc, r1=0x66))
+check("no select seen yet: a rule for select 0 does not match", r[1] == 0x66)
+r = access(c, STRH(1, 0), RA, regs(r0=RA, r1=0xabcd087d))
+check("store of a select: register unchanged", r[1] == 0xabcd087d)
+r = access(c + 0x10, LDRH(1, 0), RD, regs(r0=RD, r1=0x0001))
+check("select 0x87d matches no rule: load unchanged", r[1] == 0x0001)
+access(c, STRH(1, 0), RA, regs(r0=RA, r1=0xffff087f))
+r = access(c + 0x10, LDRH(1, 0), RD, regs(r0=RD, r1=0x17d2))
+check("select 0x87f (high bits masked): load 0x17d2 -> 0x17aa", r[1] == 0x17aa)
+r = access(c + 0x20, STRH(1, 0), RD, regs(r0=RD, r1=0x5555))
+check("store to the matched address: register unchanged", r[1] == 0x5555)
+r = access(c + 0x30, LDRH(1, 0), D11 + 0x3dc, regs(r0=D11 + 0x3dc, r1=0x77))
+check("load from another address: unchanged", r[1] == 0x77)
+r = access(c + 0x40, LDRH_W, RD, regs(r1=0x0010, r3=D11))
+check("Thumb-32 LDRH: 0x0010 - 40 kept to 16 bits -> 0xffe8", r[1] == 0xffe8)
+r = access(c + 0x50, STRH_W, RA, regs(r2=0x87e, r3=D11))
+check("Thumb-32 STRH of a select: register unchanged", r[2] == 0x87e)
+r = access(c + 0x60, LDRH_A, RD, regs(r0=RD, r1=0x15f6), arm=True)
+check("ARM LDRH, select 0x87e: set to 0x1234", r[1] == 0x1234)
+r = access(c + 0x70, STRH_A, RD, regs(r0=RD, r1=0x4444), arm=True)
+check("ARM STRH to the matched address: register unchanged", r[1] == 0x4444)
+r = access(c + 0x80, LDR(1, 0), D11 + 0x400, regs(r0=D11 + 0x400, r1=0x11223344))
+check("rule without a select: bits 15:8 set", r[1] == 0x11225a44)
+r = access(c + 0x90, STR(1, 0), D11 + 0x400, regs(r0=D11 + 0x400, r1=0x99))
+check("store to it: unchanged", r[1] == 0x99)
+r = access(c + 0xa0, LDRB_R(1, 0, 2), D11 + 0x400,
+           regs(r0=D11, r1=0x44, r2=0x400))
+check("register-offset LDRB: replaced", r[1] == 0x5a44)
+r = access(c + 0xb0, STRB_R(1, 0, 2), D11 + 0x400,
+           regs(r0=D11, r1=0x44, r2=0x400))
+check("register-offset STRB: unchanged", r[1] == 0x44)
+head, tail, dropped, hdr = ring()
+rs = records(0, head, 64)
+check("records: the 15 accesses and 5 override records", head == 20)
+want = [(D11 + 0x3dc, 0x66), (RA, 0xabcd087d), (RD, 1), (RA, 0xffff087f), (RD, 0x17aa),
+        (OVR, RD, 0x17d2, 0x17aa, 0), (RD, 0x5555), (D11 + 0x3dc, 0x77),
+        (RD, 0xffe8), (OVR, RD, 0x0010, 0xffe8, 0), (RA, 0x87e),
+        (RD, 0x1234), (OVR, RD, 0x15f6, 0x1234, 1), (RD, 0x4444),
+        (D11 + 0x400, 0x11225a44), (OVR, D11 + 0x400, 0x11223344, 0x11225a44, 2),
+        (D11 + 0x400, 0x99), (D11 + 0x400, 0x5a44),
+        (OVR, D11 + 0x400, 0x44, 0x5a44, 2), (D11 + 0x400, 0x44)]
+got = [x if x[0] == OVR else (x[1], x[2]) for x in rs]
+check("each access record holds the value given, then real and rule",
+      got == want)
+for g, w in zip(got, want):
+    if g != w:
+        print("   ", [hex(v) for v in g], "!=", [hex(v) for v in w])
+check("header: 5 overrides, none dropped", hdr[11] == 5 and dropped == 0)
+
+# 8. A dropped access still gets its value; the gap counts it
+setup(skip_sel=0, block=0, records=16, rules=rules)
+access(c, STRH(1, 0), RA, regs(r0=RA, r1=0x87f))
+for i in range(15):
+    access(c + 0x30, STR(1, 0), D11 + 0x3fc, regs(r0=D11 + 0x3fc, r1=i))
+r = access(c + 0x10, LDRH(1, 0), RD, regs(r0=RD, r1=0x1000))
+check("ring full: the load still returns 0x1000 - 40", r[1] == 0x0fd8)
+head, tail, dropped, hdr = ring()
+check("dropped 1, override counted 1", dropped == 1 and hdr[11] == 1 and head == 16)
+p32(RING + 8, 16)
+access(c + 0x30, STR(1, 0), D11 + 0x3fc, regs(r0=D11 + 0x3fc, r1=99))
+rs = records(16, r32(RING + 4), 16)
+check("gap: 1 dropped, 1 of them overridden", rs[0] == (0xffffffff, 1, 0, 0xffffffff, 1))
+
+# 9. Two free slots, an override and a pending gap: needs three, so dropped
+setup(skip_sel=0, block=0, records=16, rules=rules)
+access(c, STRH(1, 0), RA, regs(r0=RA, r1=0x87f))
+for i in range(16):
+    access(c + 0x30, STR(1, 0), D11 + 0x3fc, regs(r0=D11 + 0x3fc, r1=i))
+p32(RING + 8, 2)
+r = access(c + 0x10, LDRH(1, 0), RD, regs(r0=RD, r1=0x1000))
+head, tail, dropped, hdr = ring()
+check("gap + record + override in 2 slots: dropped, value still given",
+      head == 16 and dropped == 2 and r[1] == 0x0fd8)
+p32(RING + 8, 16)
+r = access(c + 0x10, LDRH(1, 0), RD, regs(r0=RD, r1=0x1001))
+rs = records(16, r32(RING + 4), 16)
+check("then gap, record, override in three slots",
+      len(rs) == 3 and rs[0][:2] == (0xffffffff, 2) and rs[0][4] == 1 and
+      rs[1][1:3] == (RD, 0x0fd9) and rs[2] == (OVR, RD, 0x1001, 0x0fd9, 0))
+
+# 10. A skipped access (ucode data port) still gets its value
+OA, OD = D11 + 0x160, D11 + 0x164
+setup(skip_sel=1 << 1, block=0, records=16,
+      rules=[(OD, OA, 0xffffffff, 0x00010040, 0, 0, 0xbeef)])
+access(c, STR(1, 0), OA, regs(r0=OA, r1=0x00010040))
+r = access(c + 0x10, LDRH(1, 0), OD, regs(r0=OD, r1=0x1111))
+check("skipped data port: the load still returns 0xbeef", r[1] == 0xbeef)
+access(c + 0x30, STR(1, 0), D11 + 0x3fc, regs(r0=D11 + 0x3fc, r1=7))
+rs = records(0, r32(RING + 4), 16)
+check("gap: 1 skipped, 1 overridden, select 0x00010040",
+      rs[1] == (0xffffffff, 0, 1, 0x00010040, 1))
 
 sys.exit(0 if ok else 1)
