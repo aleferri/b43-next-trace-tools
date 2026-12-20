@@ -163,6 +163,10 @@ Under `device/`, each with its README:
   `wl`'s register window; **decode-wl-mmio** and **mmio2ops** read its
   records. `make check` in its `tools/` runs the host checks of its
   pure-logic units.
+- `wl-mmio-patch/`: the same accesses on the BCA ARM SoCs, from a copy of
+  `wl.ko` and `hnd.ko` with each inline access patched into a call to its
+  `wlmmio.ko`; `tools/` has the patcher, the decoder (which also writes
+  **decode-wl-mmio**'s records) and the host checks.
 - `wl-cc-dump/`: the ChipCommon PMU state of a running device, in `dmesg`.
 - `devmem/`: `mempeek.c`, `pcicfg.c`, `memfind.c`, static helpers over
   `/dev/mem` and `/proc/bus/pci` (read MMIO, repoint `BAR0_WIN` onto
