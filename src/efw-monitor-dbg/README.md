@@ -55,9 +55,12 @@ literal (image +0xe6f34); the patcher raises it to the end of the ring.
 ```
 0x311984  X, old heap start; the image's post-link trailer, left as is
 0x311b00  tracer blob
-0x312180  ring header, then 8192 records of 20 bytes (160 KiB)
-0x33a1b0  new heap start, about 1 MiB of heap left below the top of RAM
+0x312560  ring header, then 8192 records of 20 bytes (160 KiB)
+0x33a5a0  new heap start, about 1 MiB of heap left below the top of RAM
 ```
+
+The ring moves when the tracer grows, so always take `ring=` from what
+`patch_fw.py` prints.
 
 The heap literal is per image. `patch_fw.py` knows images by their FWID and
 checks the literal still holds X; for another image pass `--heap-literal`
@@ -128,6 +131,14 @@ apply from the firmware's first instruction. Use `--block`: an override is
 applied even when its record is dropped, and then only the gap's count says
 so.
 
+`--txd` records the d11 transmit descriptors that the firmware posts. The
+4366c0's d11 (rev 65) selects a queue at d11+0xc0 (b67's `B67_MMIO_INDQSEL`).
+The queue's transmit engine is at d11+0x80 and its AQM engine at d11+0xa0,
+each with b43's 64-bit DMA registers (`B43_DMA64_TXINDEX` at +0x04,
+`B43_DMA64_TXRINGLO` at +0x08). Each store to TXINDEX records the descriptors
+from the last TXINDEX to the new one, at most `--txd-max` (default 256).
+`status` counts the descriptors that were not recorded.
+
 ### Serve it from /tmp
 
 The kernel looks for firmware in `firmware_class`'s custom path before
@@ -160,7 +171,7 @@ On the router, where brcmfmac is already loaded since boot:
 wifi down
 rmmod brcmfmac_bca      # if lsmod lists it: it holds brcmfmac
 rmmod brcmfmac
-insmod efw_monitor_dbg ring=0x312180 d11=0x18001000
+insmod efw_monitor_dbg ring=0x312560 d11=0x18001000
 cat /sys/kernel/debug/efw_monitor_dbg/trace | nc PC_IP 5000 &
 modprobe brcmfmac
 wifi up
@@ -219,6 +230,16 @@ line after it says what the chip gave:
 
 Like the gap, it takes a slot, so `seq` jumps by one. `status` counts the
 overrides.
+
+With `--txd`:
+
+```
+# txd: xmt q01 0fe0: 80060000 000000ac 00350000 00000000
+```
+
+A descriptor line has the engine (`xmt` or `aqm`), the queue, the low half
+of the descriptor's address and its four words. Each line takes a slot, so
+`seq` jumps.
 
 Traces taken before the gap records (ring magic `EFWM`) say `# dropped N
 records, ring full` when the reader noticed the drops, not where they were:
@@ -295,7 +316,8 @@ restarts the ring: the trace says `# ring restarted`.
 - **The d11 microcode's own accesses.** Watchpoints fire on ARM accesses; the
   PSM reads and writes SHM by itself, so firmware↔ucode traffic shows only the
   firmware's side.
-- **DMA**, which bypasses the ARM entirely.
+- **DMA**, which bypasses the ARM entirely. `--txd` shows what the firmware
+  posted, not what the engine fetched or when.
 - Anything after the firmware enables the MMU — it does not, on this image.
 
 Not measured: whether a watchpointed *load* from a device register performs

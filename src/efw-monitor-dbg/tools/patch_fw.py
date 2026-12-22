@@ -24,13 +24,15 @@ loaded into r0 just before the call to hnd_arena_init).
 radio register 0x87f (select d11+0x3d8, data d11+0x3da) read 40 higher:
 
   --override addr=d11+0x3da,sel=d11+0x3d8,selmask=0xffff,selval=0x87f,add=40,bits=16
+
+--txd records the d11 transmit descriptors the firmware posts.
 """
 import argparse, os, re, struct, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 RAMBASE = 0x200000
-MAGIC = 0x324D4645
-RING_HDR = 48
+MAGIC = 0x334D4645       # 'EFM3'
+RING_HDR = 52
 REC = 20
 
 # FWID: (file offset of the heap-base literal, its value)
@@ -48,7 +50,8 @@ def read_offsets(path):
     off = dict(l.split("=", 1) for l in text.split() if "=" in l)
     need = ("tramp", "dabt", "pabt", "p_watch", "p_watch_end", "p_ring",
             "p_ring_mask", "p_orig_dabt", "p_orig_pabt", "p_fw_entry",
-            "p_skip_sel", "p_block", "p_ovr", "p_ovr_end")
+            "p_skip_sel", "p_block", "p_ovr", "p_ovr_end", "p_txd", "p_txd_max",
+            "p_ram_lo", "p_ram_hi")
     try:
         return {k: int(off[k], 0) for k in need}
     except KeyError as e:
@@ -199,6 +202,12 @@ def main():
                          "bits= (8, 16 or 32, default 32), the load's size. "
                          "Addresses may be d11+OFF. Repeat for each rule; "
                          "the first that matches applies")
+    ap.add_argument("--txd", action="store_true",
+                    help="record the d11 transmit and AQM descriptors that "
+                         "each TXINDEX store posts")
+    ap.add_argument("--txd-max", type=lambda x: int(x, 0), default=256,
+                    help="descriptors recorded per TXINDEX store, at most "
+                         "(default 256)")
     ap.add_argument("--rambase", type=lambda x: int(x, 0), default=RAMBASE)
     ap.add_argument("--heap-literal", type=lambda x: int(x, 0), default=None,
                     help="file offset of the heap-base literal, for an image "
@@ -214,6 +223,8 @@ def main():
         skip_sel |= 1 << sel
     if not 0 <= a.block <= 0xFFFFFFFF:
         sys.exit("--block must fit in 32 bits")
+    if not 1 <= a.txd_max <= 4096:
+        sys.exit("--txd-max is 1 to 4096")
     watches = [(a.d11, a.mask_bits)] + a.watch
     for wbase, bits in watches:
         if not 3 <= bits <= 31:
@@ -236,8 +247,8 @@ def main():
     fw = bytearray(open(a.infile, "rb").read())
     blob = bytearray(open(a.blob, "rb").read())
     if word(blob, 0) != MAGIC:
-        sys.exit("blob does not start with the 'EFM2' parameter block")
-    if struct.pack("<I", MAGIC) in fw or struct.pack("<I", 0x4D574645) in fw:
+        sys.exit("blob does not start with the 'EFM3' parameter block")
+    if any(struct.pack("<I", m) in fw for m in (MAGIC, 0x324D4645, 0x4D574645)):
         sys.exit("%s already carries the tracer: patch the original" % a.infile)
     if fw[0x00:0x20] != fw[0x20:0x40]:
         sys.exit("the two vector tables at +0x00 and +0x20 differ: unknown layout")
@@ -259,6 +270,8 @@ def main():
         heap_left = "%d KiB left to the heap below the top of RAM %#x" % ((top - heap) // 1024, top)
     else:
         heap_left = "RAM size not in the image, check the heap still fits"
+        if a.txd:
+            sys.exit("--txd: the image does not say where RAM ends")
 
     def put(sym, val):
         struct.pack_into("<I", blob, off[sym], val)
@@ -277,6 +290,11 @@ def main():
     put("p_block", a.block)
     for i, (words, _) in enumerate(rules):
         struct.pack_into("<7I", blob, off["p_ovr"] + 32 * i, *words)
+    if a.txd:
+        put("p_txd", 1)
+        put("p_txd_max", a.txd_max)
+        put("p_ram_lo", a.rambase)
+        put("p_ram_hi", top)
 
     orig_len = len(fw)
     fw.extend(b"\x00" * (base - a.rambase - len(fw)))
@@ -308,6 +326,9 @@ def main():
                                       if a.block else "drop"))
     for i, (_, desc) in enumerate(rules):
         print("override %d          %s" % (i, desc))
+    if a.txd:
+        print("DMA                 descriptors, at most %d per TXINDEX store"
+              % a.txd_max)
     print("image               %d -> %d bytes" % (orig_len, len(fw)))
     print()
     print("insmod efw_monitor_dbg ring=%#x d11=%#x" % (ring, a.d11))
