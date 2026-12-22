@@ -635,6 +635,8 @@ static int read_allow_set(const char *val, const struct kernel_param *kp)
 		why = "a dhd probe attempt failed";
 	else if (!t->target_downloaded)
 		why = "the selected radio did not download successfully";
+	else if (!t->fw_loaded)
+		why = "a hooked reset ran after the selected radio's download";
 	else if (!pci_is_enabled(t->pdev) || t->pdev->current_state != PCI_D0)
 		why = "the selected PCI device is disabled or not in D0";
 	if (!why) {
@@ -1047,8 +1049,8 @@ static int status_show(struct seq_file *m, void *v)
 
 	seq_printf(m, "device   %s\nring     %#x\n", pci_name(t->pdev), ring);
 	if (dhd)
-		seq_printf(m, "allow    read_allow=%u target_downloaded=%u live=%u failed=%u\n",
-			   read_allow, t->target_downloaded, t->live, t->failed);
+		seq_printf(m, "allow    read_allow=%u fw_loaded=%u target_downloaded=%u live=%u failed=%u\n",
+			   read_allow, t->fw_loaded, t->target_downloaded, t->live, t->failed);
 	if (dhd && !dhd_mod)
 		seq_puts(m, "dhd      not hooked\n");
 	else if (dhd) {
@@ -1057,7 +1059,7 @@ static int status_show(struct seq_file *m, void *v)
 			seq_puts(m, "open\n");
 		else if (t->failed)
 			seq_puts(m, "closed, an earlier probe failed\n");
-		else if (t->live && !read_allow)
+		else if (t->live && t->fw_loaded && !read_allow)
 			seq_puts(m, "closed, read_allow=0 (external health validation required)\n");
 		else if (t->fw_loaded)
 			seq_puts(m, "closed, dhd still loading\n");
