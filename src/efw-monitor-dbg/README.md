@@ -15,8 +15,8 @@ Three pieces:
   firmware. It arms a CP14 watchpoint on each window and appends a record per
   access to a ring in dongle RAM.
 - `tools/patch_fw.py` — appends the blob, reserves the ring by moving the
-  start of the firmware's heap, and re-aims the reset word and the two abort
-  vectors. Needs no ARM toolchain.
+  start of the firmware's heap, and re-aims the reset word (or the entry
+  literal the startup uses) and the two abort vectors. Needs no ARM toolchain.
 - `src/` — a host module that drains the ring through BAR2 and serves it on
   debugfs, with brcmfmac or dhd loaded.
 
@@ -239,7 +239,10 @@ not being read.
 Broadcom's own driver loads the image the same way for the A7: to `rambase`,
 reset word to address 0. The patch is the same. Besides the linux-firmware
 image `patch_fw.py` knows the `rtecdc.bin` 10.10.122.309 of the Askey RTV1907;
-for another dhd image give `--heap-literal`.
+for another dhd image give `--heap-literal`. On the Archer A20, startup enters
+through a literal at file offset `0xd0` after the reset word has been consumed,
+so pass `--entry-literal 0xd0`; the reset word stays stock and the literal
+points at the trampoline.
 
 dhd resets the chip, and may power it off, outside the device lock. With
 `dhd=1` the module hooks dhd's module as it loads, before any of its code has
@@ -249,7 +252,7 @@ function.
 
 | | |
 |---|---|
-| `dhd_bus_download_firmware` | SYS_MEM and ARM resets, then the image; its return opens the gate |
+| `dhd_bus_download_firmware` | SYS_MEM and ARM resets, then the image; records a successful selected-radio download but keeps the gate closed |
 | `pcie_watchdog_reset` | every chip watchdog |
 | `si_core_reset`, `si_core_disable` | core resets, in the download and at attach |
 | `dhdpcie_free_irq` | first step of power off and remove |
@@ -258,11 +261,41 @@ function.
 
 A name also matches its GCC clones (`.constprop.N`); each match gets its own
 trampoline. The first three are required, the others are hooked where they
-exist. The gate opens when `dhd_bus_download_firmware` returns success, with
-the ARM running the new image, so the firmware's boot is read as it happens.
-It is a spinlock held across every BAR2 access, so no reset starts in the
-middle of one. `status` says whether dhd is hooked and which function last
-closed the gate.
+exist. The gate is a spinlock held across every BAR2 access, so no hooked
+reset starts in the middle of one.
+
+The gate stays closed through probe, soak and health checks. A successful
+download by the selected radio (`pci=`) is recorded, but the following bus
+init and ioctl sync can still fail and leave BAR2 unresponsive. At
+`MODULE_STATE_LIVE`, after all radios have probed and retries are done, the
+module restores readiness for the selected radio only when its download
+succeeded and no release hook marked the load failed. Root must then validate
+dmesg and the selected interface and set `read_allow=1`; before that, `trace`,
+`status` and other BAR2 accesses remain refused. Any hooked reset or release
+clears `read_allow` and readiness before touching the chip. `status` reports
+`read_allow`, `fw_loaded`, `target_downloaded`, `live` and `failed`, and why
+BAR2 access is closed. `read_allow=1` is refused unless the module is live and
+healthy for the selected radio.
+
+`start_delay_ms` delays the selected-radio path after a successful download
+for diagnosis; it defaults to 0. On AArch64 it releases `dhd_perim_lock`
+around `msleep()` and takes it back before sync, instead of sleeping with the
+lock held. Keeping `read_allow=0` during load, soak and `wl` checks and
+enabling it only after external health validation is the safe operating
+order.
+
+After an active-watchpoint trace, stop readers and unload `dhd` and the
+monitor using the capture order, then cold-power-cycle the router. The host
+cannot quiesce the dongle's CP14 debug state; reloading stock firmware on the
+same boot can fail. Do not restore stock firmware in the same boot after
+tracing.
+
+On the A20, the A7 debug setup unlocks `DBGOSLAR`, clears `DBGVCR` and all
+breakpoint/watchpoint registers, and enables `MDBGen` only afterwards. Both
+Abort entries reload `SP_abt` from a patcher-supplied absolute pointer before
+saving r0-r12, because the stock abort stubs clobber `SP_abt` and the patched
+vectors are live before the trampoline's one-time stack setup. The 16-record
+and larger-ring images share the same r17 abort-vector and CP14 bytes.
 
 This needs an ARM (no `THUMB2_KERNEL`) or AArch64 kernel before 4.5 with
 writable module text (no `DEBUG_SET_MODULE_RONX`) and `KALLSYMS`; no kprobes.
@@ -334,3 +367,5 @@ takes the entry points, the parameter block's layout and the number of
 watchpoints from the offsets file. `tracer/emu_test.py` runs the blob's
 handlers under the unicorn emulator (`pip install unicorn`), access by
 access, and checks the ring: records, gaps, skips, waits and overrides.
+`tracer/emu_chain_test.py` exercises DABT/PABT native chaining from an
+invalid `SP_abt` against the same blob and offsets.
