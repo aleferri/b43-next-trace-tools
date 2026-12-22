@@ -115,7 +115,7 @@ struct tracer {
 	spinlock_t gate;	/* dhd: held across BAR2 accesses, and by the hooks */
 	unsigned long gate_flags;
 	bool running;		/* dhd: read_allow set after probe, no hooked reset since */
-	bool fw_loaded;		/* dhd: selected radio download returned success since a hook */
+	bool fw_loaded;		/* dhd: selected radio ready; set at download/LIVE, cleared by hooks */
 	bool target_downloaded;	/* dhd: selected radio downloaded successfully in this load */
 	bool live;		/* dhd: the module is live, so probing and retries are over */
 	bool failed;		/* dhd: a release hook ran while loading */
@@ -576,8 +576,18 @@ static int dhd_module_event(struct notifier_block *nb, unsigned long ev, void *d
 	if (ev == MODULE_STATE_COMING && !dhd_mod) {
 		dhd_patch(mod);
 	} else if (ev == MODULE_STATE_LIVE && mod == dhd_mod) {
+		/*
+		 * The other radios can probe after the selected one, and their
+		 * resets clear the global fw_loaded even though they do not reset
+		 * the selected radio. All probing and retries are finished now.
+		 * Restore readiness only from the selected radio's successful
+		 * download and a failure-free probe. This does not open the gate:
+		 * root must still validate health and set read_allow. Every later
+		 * hooked reset or release clears fw_loaded and read_allow again.
+		 */
 		spin_lock_irqsave(&t->gate, flags);
 		t->live = true;
+		t->fw_loaded = t->target_downloaded && !t->failed;
 		t->running = read_allow && t->fw_loaded && !t->failed;
 		spin_unlock_irqrestore(&t->gate, flags);
 		pr_info(DRV ": dhd LIVE: running=%u fw_loaded=%u target_downloaded=%u failed=%u read_allow=%u\n",

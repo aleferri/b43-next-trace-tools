@@ -26,11 +26,13 @@ MODULE_SOURCE := $(abspath ../../src/efw_monitor_dbg.c)
 REPO_ROOT := $(abspath ../../../..)
 BUILD := $(CURDIR)/build
 TEST_CFLAGS ?= -O2 -fno-strict-aliasing -Wall -Wextra -Werror
+HOST_CC ?= cc
+READINESS_CFLAGS ?= -std=c99 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-sign-compare
 
-.PHONY: all validate check aarch64 arm32 arm32-template check-dhd clean
+.PHONY: all validate check aarch64 arm32 arm32-template readiness check-dhd clean
 all: validate
 validate: check check-dhd
-check: aarch64 arm32 arm32-template
+check: aarch64 arm32 arm32-template readiness
 
 $(BUILD):
 	mkdir -p "$@"
@@ -63,6 +65,15 @@ $(BUILD)/arm32_compile.o: arm32_compile.c $(BUILD)/arm32_snippet.h
 
 arm32: $(BUILD)/arm32_compile.o
 	@printf 'PASS: ARM32 trampoline compiles with -Werror\n'
+
+$(BUILD)/readiness_snippet.h: extract_readiness.py $(MODULE_SOURCE) | $(BUILD)
+	$(PYTHON) extract_readiness.py --source "$(MODULE_SOURCE)" --output "$@"
+
+$(BUILD)/readiness_test: readiness_test.c $(BUILD)/readiness_snippet.h
+	$(HOST_CC) $(READINESS_CFLAGS) -I"$(BUILD)" -o "$@" "$<"
+
+readiness: $(BUILD)/readiness_test
+	@"$(BUILD)/readiness_test" | tee "$(BUILD)/readiness.out"
 
 arm32-template: check_arm32_template.py $(MODULE_SOURCE)
 	@$(PYTHON) check_arm32_template.py --repo-root "$(REPO_ROOT)" \

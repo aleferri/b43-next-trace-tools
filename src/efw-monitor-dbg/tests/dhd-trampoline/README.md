@@ -15,6 +15,9 @@ kernel module, patch a live `dhd`, access BAR2, or modify firmware.
   `stp x29, x30, [sp, #-144]!` first instruction.
 - `arm32_compile.c`: compile check for the extracted ARM32 implementation.
 - `extract_snippet.py`: extracts the ARM64 or ARM32 block from the module.
+- `extract_readiness.py`, `readiness_test.c`: compile the real readiness/reset/
+  download/module-event functions and exercise the three-radio probe, failed
+  downloads/probes, post-LIVE reset/release revocation, redownload, and removal.
 - `check_arm32_template.py`: compares all 18 ARM32 template words with a git
   base ref (`main` by default).
 - `check_dhd.py`: applies the hook-name scan and AArch64 `movable()` policy to
@@ -72,8 +75,8 @@ make validate \
   BASE_REF=main
 ```
 
-`validate` runs `aarch64`, `arm32`, `arm32-template`, and `check-dhd`. If the
-stock dhd module is unavailable, run the first three without it:
+`validate` runs `aarch64`, `arm32`, `arm32-template`, `readiness`, and
+`check-dhd`. If the stock dhd module is unavailable, run the first four without it:
 
 ```sh
 make check \
@@ -96,6 +99,12 @@ OK: all AArch64 trampoline tests passed
 PASS: 20 identical AArch64 QEMU runs
 ```
 
+A successful readiness run finishes with:
+
+```text
+OK: all readiness tests passed using extracted module C
+```
+
 For the stock A20 dhd, `check-dhd` must find all three required hooks and
 accept all six targets found in that binary. Its final line is:
 
@@ -103,7 +112,7 @@ accept all six targets found in that binary. Its final line is:
 PASS: all required hooks present; all 6 targets accepted
 ```
 
-Run individual targets with `make aarch64`, `make arm32`,
+Run individual targets with `make aarch64`, `make arm32`, `make readiness`,
 `make arm32-template`, or `make check-dhd` and the same tool variables. Use
 `make clean` to remove `build/`.
 
