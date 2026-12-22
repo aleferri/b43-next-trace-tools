@@ -67,6 +67,17 @@ checks the literal still holds X; for another image pass `--heap-literal`
 with the file offset of the word loaded into `r0` before the call to
 `hnd_arena_init`.
 
+For a 4366c0 image, the literal can be found without reading the code.
+In the 13 images checked, X is where the image's trailer starts: a 38-byte
+block, then the version string, then the string's length in the last two
+bytes. X is also the largest word value in the image that lies in the last
+64 KiB below the image end. The image holds X in three aligned words, and
+only one of them is the literal. Patch each with `--heap-literal`, boot it
+and start an AP. With the right one, the firmware starts, `status` shows the
+ring magic and the trace parses with no jumps in `seq`. With a wrong one,
+the firmware did not start, or the ring magic was 0, or the trace had
+broken lines. Such an image also crashed the host on BAR2 reads (RT-AC86U).
+
 ## Use
 
 The steps are for brcmfmac on OpenWrt; elsewhere only where the files go

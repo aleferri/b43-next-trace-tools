@@ -43,6 +43,9 @@ TXD_FLEN = 14           # the TX header's frame length, in that buffer
 KNOWN = {
     "01-d2cbb8fd": (0xE6F34, 0x311984),   # 4366c0 10.28.2 (r769115), linux-firmware
     "01-ec09f002": (0xD5174, 0x2FFCF4),   # 4366c0 10.10.122.309 (r673690), dhd, Askey RTV1907
+    # Found by value search and run checks, 2026-12-22 (README, "Where it lives in RAM").
+    "01-9cc0c14d": (0xE4E78, 0x30FCA8),   # 4366c0 10.10.122.20 (r683106), dhd.ko of Asus Merlin 386.14_2
+    "01-1a78d673": (0x10624C, 0x331B54),  # 4366c0 10.10.131.116 (r811008), Zyxel DX5401-B0
 }
 
 
@@ -157,7 +160,8 @@ def heap_literal(fw, rambase, override):
             sys.exit("word at %#x is %#x, not an address near the image end %#x"
                      % (off, x, end))
         return off, x
-    m = re.search(rb"FWID: ([0-9a-f]+-[0-9a-f]+)", fw)
+    # Some builds write "FWID 01-..." without the colon.
+    m = re.search(rb"FWID:? ([0-9a-f]+-[0-9a-f]+)", fw)
     fwid = m.group(1).decode() if m else None
     if fwid not in KNOWN:
         sys.exit("image FWID %s is not a known one: give --heap-literal" % fwid)
