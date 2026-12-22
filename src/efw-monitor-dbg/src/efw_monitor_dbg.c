@@ -11,7 +11,8 @@
  * how many were dropped there, and how many the patch told it to skip.
  * When the patch told it to change the value a load gives the firmware, an
  * override record follows the access's record, with the real value. An EFM3
- * tracer can also record the d11 transmit descriptors the firmware posts.
+ * tracer can also record the d11 transmit descriptors the firmware posts and
+ * copies of the frames' headers.
  *
  * BAR2 is touched only while the chip can answer. brcmfmac resets it only in
  * probe and remove, which hold the device lock: BAR2 is read with that lock
@@ -21,7 +22,7 @@
  * download opens it once it has started the ARM. The gate is a spinlock held
  * across every BAR2 access, so no reset starts in the middle of one.
  *
- *   insmod efw_monitor_dbg ring=0x312560 d11=0x18001000   (patch_fw.py prints it)
+ *   insmod efw_monitor_dbg ring=0x312900 d11=0x18001000   (patch_fw.py prints it)
  *   cat /sys/kernel/debug/efw_monitor_dbg/trace | nc PC_IP 5000 &
  *   modprobe brcmfmac            (dhd: dhd=1 above, then load dhd)
  *
@@ -66,7 +67,7 @@
 #define R_WAITMAX	0x28
 #define R_OVERRIDES	0x2c
 #define R_RECORDS	0x30
-#define R_TXD_LOST	0x30	/* EFM3: descriptors not recorded */
+#define R_TXD_LOST	0x30	/* EFM3: descriptors and frame copies not recorded */
 #define R_RECORDS3	0x34
 #define REC_WORDS	5
 #define REC_BYTES	(REC_WORDS * 4)
@@ -75,6 +76,8 @@
 #define OVR_PC		0xfffffffeu	/* an override record: address, real, new, rule */
 #define KIND(pc)	((pc) >> 24)	/* EFM3, these: */
 #define KIND_DESC	0xfe		/* a DMA descriptor: engine, queue, address */
+#define KIND_COPY	0xfc		/* a frame copy: reason, bytes */
+#define KIND_BYTES	0xfd		/* 16 bytes of it */
 
 #define BATCH		1024	/* records per read() */
 #define CHUNK		64	/* per hold of the chip: with dhd, interrupts are off */
@@ -548,18 +551,31 @@ static void format_addr(char *where, size_t len, u32 addr)
 		snprintf(where, len, "%08x", addr);
 }
 
+/* Why a frame copy has no 802.11 header: tracer.S's TXC_* */
+static const char * const copy_reason[] = {
+	"ok", "noram", "flen", "fc", "split",
+};
+
 /* The EFM3 kinds of the tracer's own records */
 static int format_efm3(char *buf, const __le32 *raw)
 {
 	u32 pc = le32_to_cpu(raw[0]), w1 = le32_to_cpu(raw[1]);
 	u32 w2 = le32_to_cpu(raw[2]), w3 = le32_to_cpu(raw[3]);
-	u32 w4 = le32_to_cpu(raw[4]);
+	u32 w4 = le32_to_cpu(raw[4]), r = (pc >> 16) & 0xff;
 
 	if (KIND(pc) == KIND_DESC)
 		return scnprintf(buf, LINE_MAX,
 				 "# txd: %s q%02u %04x: %08x %08x %08x %08x\n",
 				 pc & BIT(23) ? "aqm" : "xmt", (pc >> 16) & 0x7f,
 				 pc & 0xffff, w1, w2, w3, w4);
+	if (KIND(pc) == KIND_COPY)
+		return scnprintf(buf, LINE_MAX,
+				 "# txcopy: %u bytes, %s, flen %u, mpdu %d, fc %04x hdr %u, desc %08x\n",
+				 pc & 0xffff, r < ARRAY_SIZE(copy_reason) ? copy_reason[r] : "?",
+				 w1, (int)w2, w3 & 0xffff, w3 >> 16, w4);
+	if (KIND(pc) == KIND_BYTES)
+		return scnprintf(buf, LINE_MAX, "# txbytes: +%03x %16ph\n",
+				 pc & 0xffff, &raw[1]);
 	return scnprintf(buf, LINE_MAX, "# unknown record %08x %08x %08x %08x %08x\n",
 			 pc, w1, w2, w3, w4);
 }
@@ -767,7 +783,7 @@ static int status_show(struct seq_file *m, void *v)
 		   skipped, waits, waitmax);
 	seq_printf(m, "override %u loads given another value\n", overrides);
 	if (magic == RING_MAGIC3)
-		seq_printf(m, "txd lost %u descriptors not recorded\n",
+		seq_printf(m, "txd lost %u descriptors or frame copies not recorded\n",
 			   txd_lost);
 	seq_printf(m, "monitor  %s (DBGDSCRext %#010x)\n",
 		   (dscr & BIT(15)) ? "on" : "OFF -- MDBGen did not stick", dscr);

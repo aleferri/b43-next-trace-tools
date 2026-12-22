@@ -25,7 +25,8 @@ radio register 0x87f (select d11+0x3d8, data d11+0x3da) read 40 higher:
 
   --override addr=d11+0x3da,sel=d11+0x3d8,selmask=0xffff,selval=0x87f,add=40,bits=16
 
---txd records the d11 transmit descriptors the firmware posts.
+--txd records the d11 transmit descriptors the firmware posts, and --txd-copy
+the TX header and the masked 802.11 header of each frame.
 """
 import argparse, os, re, struct, sys
 
@@ -34,6 +35,9 @@ RAMBASE = 0x200000
 MAGIC = 0x334D4645       # 'EFM3'
 RING_HDR = 52
 REC = 20
+TXD_BUF = 192           # tracer.S's S_BUF
+TXD_HDR = 128           # the 802.11 header's offset: 4-byte offload header + 124-byte TX header
+TXD_FLEN = 14           # the TX header's frame length, in that buffer
 
 # FWID: (file offset of the heap-base literal, its value)
 KNOWN = {
@@ -51,7 +55,8 @@ def read_offsets(path):
     need = ("tramp", "dabt", "pabt", "p_watch", "p_watch_end", "p_ring",
             "p_ring_mask", "p_orig_dabt", "p_orig_pabt", "p_fw_entry",
             "p_skip_sel", "p_block", "p_ovr", "p_ovr_end", "p_txd", "p_txd_max",
-            "p_ram_lo", "p_ram_hi")
+            "p_txd_bytes", "p_txd_hdr", "p_txd_flen", "p_txd_lim", "p_ram_lo",
+            "p_ram_hi")
     try:
         return {k: int(off[k], 0) for k in need}
     except KeyError as e:
@@ -208,6 +213,12 @@ def main():
     ap.add_argument("--txd-max", type=lambda x: int(x, 0), default=256,
                     help="descriptors recorded per TXINDEX store, at most "
                          "(default 256)")
+    ap.add_argument("--txd-copy", type=lambda x: int(x, 0), default=0,
+                    metavar="BYTES",
+                    help="with --txd: copy the first BYTES (at most %d) of "
+                         "each frame's first buffer: the %d-byte TX header, "
+                         "then the 802.11 header with its addresses as 0, "
+                         "nothing after it" % (TXD_BUF, TXD_HDR))
     ap.add_argument("--rambase", type=lambda x: int(x, 0), default=RAMBASE)
     ap.add_argument("--heap-literal", type=lambda x: int(x, 0), default=None,
                     help="file offset of the heap-base literal, for an image "
@@ -225,6 +236,10 @@ def main():
         sys.exit("--block must fit in 32 bits")
     if not 1 <= a.txd_max <= 4096:
         sys.exit("--txd-max is 1 to 4096")
+    if a.txd_copy and not a.txd:
+        sys.exit("--txd-copy needs --txd")
+    if not 0 <= a.txd_copy <= TXD_BUF:
+        sys.exit("--txd-copy is 0 to %d" % TXD_BUF)
     watches = [(a.d11, a.mask_bits)] + a.watch
     for wbase, bits in watches:
         if not 3 <= bits <= 31:
@@ -291,8 +306,12 @@ def main():
     for i, (words, _) in enumerate(rules):
         struct.pack_into("<7I", blob, off["p_ovr"] + 32 * i, *words)
     if a.txd:
-        put("p_txd", 1)
+        put("p_txd", 1 | (2 if a.txd_copy else 0))
         put("p_txd_max", a.txd_max)
+        put("p_txd_bytes", a.txd_copy)
+        put("p_txd_hdr", TXD_HDR)
+        put("p_txd_flen", TXD_FLEN)
+        put("p_txd_lim", max(a.txd_copy, TXD_HDR + 2))
         put("p_ram_lo", a.rambase)
         put("p_ram_hi", top)
 
@@ -327,8 +346,9 @@ def main():
     for i, (_, desc) in enumerate(rules):
         print("override %d          %s" % (i, desc))
     if a.txd:
-        print("DMA                 descriptors, at most %d per TXINDEX store"
-              % a.txd_max)
+        print("DMA                 descriptors, at most %d per TXINDEX store; %s"
+              % (a.txd_max, "frame copies of %d bytes" % a.txd_copy
+                 if a.txd_copy else "no frame copies"))
     print("image               %d -> %d bytes" % (orig_len, len(fw)))
     print()
     print("insmod efw_monitor_dbg ring=%#x d11=%#x" % (ring, a.d11))

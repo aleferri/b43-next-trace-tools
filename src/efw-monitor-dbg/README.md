@@ -55,8 +55,8 @@ literal (image +0xe6f34); the patcher raises it to the end of the ring.
 ```
 0x311984  X, old heap start; the image's post-link trailer, left as is
 0x311b00  tracer blob
-0x312560  ring header, then 8192 records of 20 bytes (160 KiB)
-0x33a5a0  new heap start, about 1 MiB of heap left below the top of RAM
+0x312900  ring header, then 8192 records of 20 bytes (160 KiB)
+0x33a940  new heap start, about 1 MiB of heap left below the top of RAM
 ```
 
 The ring moves when the tracer grows, so always take `ring=` from what
@@ -139,6 +139,14 @@ each with b43's 64-bit DMA registers (`B43_DMA64_TXINDEX` at +0x04,
 from the last TXINDEX to the new one, at most `--txd-max` (default 256).
 `status` counts the descriptors that were not recorded.
 
+`--txd-copy BYTES` also copies the start of each frame's first buffer: the
+128-byte TX header, then the 802.11 header with every address as 0, and
+nothing after it, so no body and no key. It copies only when the TX header's
+frame length (offset 14) fits the frame's bytes past the TX header; the
+`# txcopy` line says why it did not. The other TX header bytes are copied as
+they are: check a trace for the station's and the AP's addresses before you
+keep it.
+
 ### Serve it from /tmp
 
 The kernel looks for firmware in `firmware_class`'s custom path before
@@ -171,7 +179,7 @@ On the router, where brcmfmac is already loaded since boot:
 wifi down
 rmmod brcmfmac_bca      # if lsmod lists it: it holds brcmfmac
 rmmod brcmfmac
-insmod efw_monitor_dbg ring=0x312560 d11=0x18001000
+insmod efw_monitor_dbg ring=0x312900 d11=0x18001000
 cat /sys/kernel/debug/efw_monitor_dbg/trace | nc PC_IP 5000 &
 modprobe brcmfmac
 wifi up
@@ -231,15 +239,17 @@ line after it says what the chip gave:
 Like the gap, it takes a slot, so `seq` jumps by one. `status` counts the
 overrides.
 
-With `--txd`:
+With `--txd` and `--txd-copy`:
 
 ```
 # txd: xmt q01 0fe0: 80060000 000000ac 00350000 00000000
+# txcopy: 152 bytes, ok, flen 148, mpdu 144, fc 0050 hdr 24, desc 00340fe0
+# txbytes: +080 50 00 3a 01 00 00 00 00 00 00 00 00 00 00 00 00
 ```
 
 A descriptor line has the engine (`xmt` or `aqm`), the queue, the low half
-of the descriptor's address and its four words. Each line takes a slot, so
-`seq` jumps.
+of the descriptor's address and its four words. The copy follows the frame's
+last descriptor. Each line takes a slot, so `seq` jumps.
 
 Traces taken before the gap records (ring magic `EFWM`) say `# dropped N
 records, ring full` when the reader noticed the drops, not where they were:
