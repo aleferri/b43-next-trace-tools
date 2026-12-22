@@ -264,16 +264,18 @@ It is a spinlock held across every BAR2 access, so no reset starts in the
 middle of one. `status` says whether dhd is hooked and which function last
 closed the gate.
 
-This needs an ARM kernel before 4.5 with writable module text (no
-`DEBUG_SET_MODULE_RONX`, no `THUMB2_KERNEL`) and `KALLSYMS`; no kprobes. A
-first instruction is moved only if it is a `push` without `pc` or an `ldr`
-with an immediate offset and no `pc`: anything else and dhd is not hooked
-(dmesg says which), and BAR2 is not read. dhd must load after this module,
-and this module cannot be removed while dhd is loaded: dhd runs its
-trampolines.
+This needs an ARM (no `THUMB2_KERNEL`) or AArch64 kernel before 4.5 with
+writable module text (no `DEBUG_SET_MODULE_RONX`) and `KALLSYMS`; no kprobes.
+A first instruction is moved only if it is a `push` without `pc` or an `ldr`
+with an immediate offset and no `pc` (ARM), or an `stp x29, x30, [sp, #imm]!`
+or such an `ldr` (AArch64): anything else and dhd is not hooked (dmesg says
+which), and BAR2 is not read. dhd must load after this module, and this
+module cannot be removed while dhd is loaded: dhd runs its trampolines.
 
 Checked on the dhd.ko of 7.14.164.307 (cpe4.16L05, BCM63138, 3.4.11-rt19):
-all seven functions found start with `push` or `ldr r3, [r0]`. dhd opens
+all seven functions found start with `push` or `ldr r3, [r0]`. Checked on the
+dhd.ko of 1.363.45.84015 (TP-Link Archer A20, BCM4908, 4.1.27 AArch64): all
+six functions found start with `stp x29, x30, [sp, #-N]!`. dhd opens
 `firmware_path` + `/4366c0/rtecdc.bin` (for the 4365 too), and needs nothing
 else from that directory: serve the patched image from one of its own
 (`ring=` and `d11=` as `patch_fw.py` prints them):
@@ -289,6 +291,9 @@ insmod dhd.ko firmware_path=/tmp/dhd
 The other parameters of dhd stay those of the boot script. With other radios
 on the bus `pci=` picks the 4366 (`/sys/bus/pci/devices/*/device`). Every download
 restarts the ring: the trace says `# ring restarted`.
+
+The host-side dhd trampoline validation suite and its run instructions are in
+[`tests/dhd-trampoline`](tests/dhd-trampoline/README.md).
 
 ## What a watchpoint cannot see
 
