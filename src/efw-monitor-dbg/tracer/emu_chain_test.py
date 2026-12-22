@@ -75,8 +75,14 @@ def native_chain(name, serial):
                                       "PC", hex(uc.reg_read(UC_ARM_REG_PC)))
     assert uc.reg_read(UC_ARM_REG_SPSR) == original_spsr, (name, "SPSR_abt")
     assert uc.reg_read(UC_ARM_REG_SP) == BASE + OFF["stack_top"], (name, "SP_abt")
-    frame = struct.unpack("<13I", uc.mem_read(BASE + OFF["stack_top"] - 52, 52))
-    assert frame == tuple(original), (name, "saved frame", frame, original)
+    if name == "pabt":
+        # pabt saves LR too: main's frame is {r0-r12, lr}.
+        frame = struct.unpack("<14I", uc.mem_read(BASE + OFF["stack_top"] - 56, 56))
+        assert frame == tuple(original) + (original_lr,), (
+            name, "saved frame", frame, original + [original_lr])
+    else:
+        frame = struct.unpack("<13I", uc.mem_read(BASE + OFF["stack_top"] - 52, 52))
+        assert frame == tuple(original), (name, "saved frame", frame, original)
     print("PASS", name, "native chain", serial, "from invalid SP_abt")
 
 

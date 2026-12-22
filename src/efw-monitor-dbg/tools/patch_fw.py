@@ -31,19 +31,28 @@ loaded into r0 just before the call to hnd_arena_init).
 radio register 0x87f (select d11+0x3d8, data d11+0x3da) read 40 higher:
 
   --override addr=d11+0x3da,sel=d11+0x3d8,selmask=0xffff,selval=0x87f,add=40,bits=16
+
+--txd records the d11 transmit descriptors the firmware posts, and --txd-copy
+the TX header and the masked 802.11 header of each frame.
 """
 import argparse, os, re, struct, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 RAMBASE = 0x200000
-MAGIC = 0x324D4645
-RING_HDR = 48
+MAGIC = 0x334D4645       # 'EFM3'
+RING_HDR = 52
 REC = 20
+TXD_BUF = 192           # tracer.S's S_BUF
+TXD_HDR = 128           # the 802.11 header's offset: 4-byte offload header + 124-byte TX header
+TXD_FLEN = 14           # the TX header's frame length, in that buffer
 
 # FWID: (file offset of the heap-base literal, its value)
 KNOWN = {
     "01-d2cbb8fd": (0xE6F34, 0x311984),   # 4366c0 10.28.2 (r769115), linux-firmware
     "01-ec09f002": (0xD5174, 0x2FFCF4),   # 4366c0 10.10.122.309 (r673690), dhd, Askey RTV1907
+    # Found by value search and run checks, 2026-12-22 (README, "Where it lives in RAM").
+    "01-9cc0c14d": (0xE4E78, 0x30FCA8),   # 4366c0 10.10.122.20 (r683106), dhd.ko of Asus Merlin 386.14_2
+    "01-1a78d673": (0x10624C, 0x331B54),  # 4366c0 10.10.131.116 (r811008), Zyxel DX5401-B0
 }
 
 
@@ -55,8 +64,9 @@ def read_offsets(path):
     off = dict(l.split("=", 1) for l in text.split() if "=" in l)
     need = ("tramp", "dabt", "pabt", "p_watch", "p_watch_end", "p_ring",
             "p_ring_mask", "p_orig_dabt", "p_orig_pabt", "p_fw_entry",
-            "p_skip_sel", "p_block", "p_ovr", "p_ovr_end",
-            "p_stack_top", "stack_top")
+            "p_skip_sel", "p_block", "p_ovr", "p_ovr_end", "p_txd", "p_txd_max",
+            "p_txd_bytes", "p_txd_hdr", "p_txd_flen", "p_txd_lim", "p_ram_lo",
+            "p_ram_hi", "p_stack_top", "stack_top")
     try:
         return {k: int(off[k], 0) for k in need}
     except KeyError as e:
@@ -157,7 +167,8 @@ def heap_literal(fw, rambase, override):
             sys.exit("word at %#x is %#x, not an address near the image end %#x"
                      % (off, x, end))
         return off, x
-    m = re.search(rb"FWID: ([0-9a-f]+-[0-9a-f]+)", fw)
+    # Some builds write "FWID 01-..." without the colon.
+    m = re.search(rb"FWID:? ([0-9a-f]+-[0-9a-f]+)", fw)
     fwid = m.group(1).decode() if m else None
     if fwid not in KNOWN:
         sys.exit("image FWID %s is not a known one: give --heap-literal" % fwid)
@@ -207,6 +218,18 @@ def main():
                          "bits= (8, 16 or 32, default 32), the load's size. "
                          "Addresses may be d11+OFF. Repeat for each rule; "
                          "the first that matches applies")
+    ap.add_argument("--txd", action="store_true",
+                    help="record the d11 transmit and AQM descriptors that "
+                         "each TXINDEX store posts")
+    ap.add_argument("--txd-max", type=lambda x: int(x, 0), default=256,
+                    help="descriptors recorded per TXINDEX store, at most "
+                         "(default 256)")
+    ap.add_argument("--txd-copy", type=lambda x: int(x, 0), default=0,
+                    metavar="BYTES",
+                    help="with --txd: copy the first BYTES (at most %d) of "
+                         "each frame's first buffer: the %d-byte TX header, "
+                         "then the 802.11 header with its addresses as 0, "
+                         "nothing after it" % (TXD_BUF, TXD_HDR))
     ap.add_argument("--rambase", type=lambda x: int(x, 0), default=RAMBASE)
     ap.add_argument("--heap-literal", type=lambda x: int(x, 0), default=None,
                     help="file offset of the heap-base literal, for an image "
@@ -229,6 +252,12 @@ def main():
         skip_sel |= 1 << sel
     if not 0 <= a.block <= 0xFFFFFFFF:
         sys.exit("--block must fit in 32 bits")
+    if not 1 <= a.txd_max <= 4096:
+        sys.exit("--txd-max is 1 to 4096")
+    if a.txd_copy and not a.txd:
+        sys.exit("--txd-copy needs --txd")
+    if not 0 <= a.txd_copy <= TXD_BUF:
+        sys.exit("--txd-copy is 0 to %d" % TXD_BUF)
     watches = [(a.d11, a.mask_bits)] + a.watch
     for wbase, bits in watches:
         if not 3 <= bits <= 31:
@@ -251,8 +280,8 @@ def main():
     fw = bytearray(open(a.infile, "rb").read())
     blob = bytearray(open(a.blob, "rb").read())
     if word(blob, 0) != MAGIC:
-        sys.exit("blob does not start with the 'EFM2' parameter block")
-    if struct.pack("<I", MAGIC) in fw or struct.pack("<I", 0x4D574645) in fw:
+        sys.exit("blob does not start with the 'EFM3' parameter block")
+    if any(struct.pack("<I", m) in fw for m in (MAGIC, 0x324D4645, 0x4D574645)):
         sys.exit("%s already carries the tracer: patch the original" % a.infile)
     if fw[0x00:0x20] != fw[0x20:0x40]:
         sys.exit("the two vector tables at +0x00 and +0x20 differ: unknown layout")
@@ -281,6 +310,8 @@ def main():
         heap_left = "%d KiB left to the heap below the top of RAM %#x" % ((top - heap) // 1024, top)
     else:
         heap_left = "RAM size not in the image, check the heap still fits"
+        if a.txd:
+            sys.exit("--txd: the image does not say where RAM ends")
 
     def put(sym, val):
         struct.pack_into("<I", blob, off[sym], val)
@@ -300,6 +331,15 @@ def main():
     put("p_block", a.block)
     for i, (words, _) in enumerate(rules):
         struct.pack_into("<7I", blob, off["p_ovr"] + 32 * i, *words)
+    if a.txd:
+        put("p_txd", 1 | (2 if a.txd_copy else 0))
+        put("p_txd_max", a.txd_max)
+        put("p_txd_bytes", a.txd_copy)
+        put("p_txd_hdr", TXD_HDR)
+        put("p_txd_flen", TXD_FLEN)
+        put("p_txd_lim", max(a.txd_copy, TXD_HDR + 2))
+        put("p_ram_lo", a.rambase)
+        put("p_ram_hi", top)
 
     orig_len = len(fw)
     fw.extend(b"\x00" * (base - a.rambase - len(fw)))
@@ -335,6 +375,10 @@ def main():
                                       if a.block else "drop"))
     for i, (_, desc) in enumerate(rules):
         print("override %d          %s" % (i, desc))
+    if a.txd:
+        print("DMA                 descriptors, at most %d per TXINDEX store; %s"
+              % (a.txd_max, "frame copies of %d bytes" % a.txd_copy
+                 if a.txd_copy else "no frame copies"))
     print("image               %d -> %d bytes" % (orig_len, len(fw)))
     print()
     print("insmod efw_monitor_dbg ring=%#x d11=%#x" % (ring, a.d11))

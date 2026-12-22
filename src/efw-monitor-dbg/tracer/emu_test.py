@@ -26,7 +26,7 @@ OFF = {k: int(v, 0) for k, v in OFF.items()}
 BASE, RING, CODE, STACK = 0x300000, 0x310000, 0x200000, 0x380000
 D11 = 0x18001000
 REC = 20
-HDR = 48
+HDR = 52                    # EFM3
 
 uc = Uc(UC_ARCH_ARM, UC_MODE_THUMB)
 uc.mem_map(0x200000, 0x200000)
@@ -86,7 +86,7 @@ def setup(skip_sel, block, records, rules=()):
     uc.mem_write(RING, b"\xee" * (HDR + records * REC))
     uc.reg_write(UC_ARM_REG_CPSR, 0x13 | 0x20 | 0xc0)
     uc.emu_start(BASE + OFF["tramp"] | 1, CODE)
-    assert r32(RING) == 0x324d4645, hex(r32(RING))
+    assert r32(RING) == 0x334d4645, hex(r32(RING))
 
 
 def access(code, insn, addr, regs, arm=False):
