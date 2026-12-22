@@ -159,8 +159,12 @@ tramp:
 	cps	#0x13
 	isb
 
+	movw	r0, #0x31aa		/* ~CORESIGHT_UNLOCK: clear the OS Lock */
+	movt	r0, #0x3a53
+	mcr	p14, 0, r0, c1, c0, 4	/* DBGOSLAR */
+	isb
 	movs	r0, #0
-	mcr	p14, 0, r0, c1, c0, 4	/* DBGOSLAR: clear the OS Lock */
+	mcr	p14, 0, r0, c0, c7, 0	/* DBGVCR: no vector catch */
 	isb
 	str	r0, [r7, #S_BP]
 	str	r0, [r7, #S_PDROP]
@@ -176,16 +180,26 @@ tramp:
 	adds	r1, r1, #32
 	cmp	r1, r2
 	blo	1b
-	mcr	p14, 0, r0, c0, c0, 5	/* DBGBCR0 off */
+	movs	r0, #0
+	.irp	i, 0, 1, 2, 3, 4, 5	/* the A7 has six breakpoints */
+	mcr	p14, 0, r0, c0, c\i, 4	/* DBGBVRn */
+	mcr	p14, 0, r0, c0, c\i, 5	/* DBGBCRn */
+	.endr
 	.irp	i, 0, 1, 2, 3		/* the A7 has four watchpoints */
+	mcr	p14, 0, r0, c0, c\i, 6	/* DBGWVRn */
+	mcr	p14, 0, r0, c0, c\i, 7	/* DBGWCRn */
+	.endr
+	isb
+	mrc	p14, 0, r0, c0, c1, 0	/* DBGDSCRint */
+	orr	r0, r0, #0x8000		/* MDBGen: monitor-mode debug */
+	mcr	p14, 0, r0, c0, c2, 2	/* DBGDSCRext */
+	isb
+	.irp	i, 0, 1, 2, 3
 	ldr	r0, [r7, #P_WATCH + 8 * \i]
 	mcr	p14, 0, r0, c0, c\i, 6	/* DBGWVRn */
 	ldr	r0, [r7, #P_WATCH + 8 * \i + 4]
 	mcr	p14, 0, r0, c0, c\i, 7	/* DBGWCRn */
 	.endr
-	mrc	p14, 0, r0, c0, c2, 2	/* DBGDSCRext */
-	orr	r0, r0, #0x8000		/* MDBGen: monitor-mode debug */
-	mcr	p14, 0, r0, c0, c2, 2
 	isb
 
 	ldr	r1, [r7, #P_RING]	/* publish an empty ring, magic last */
@@ -200,7 +214,7 @@ tramp:
 	str	r0, [r1, #R_OVERRIDES]
 	ldr	r0, [r7, #P_RING_MASK]
 	str	r0, [r1, #R_MASK]
-	mrc	p14, 0, r0, c0, c2, 2	/* did MDBGen stick */
+	mrc	p14, 0, r0, c0, c1, 0	/* did MDBGen stick */
 	str	r0, [r1, #R_DSCR]
 	mrc	p14, 0, r0, c7, c14, 6	/* DBGAUTHSTATUS: is debug allowed at all */
 	str	r0, [r1, #R_AUTH]
@@ -262,7 +276,7 @@ dabt:
 	tst	r5, #2
 	ite	eq
 	moveq	r6, #0x67		/* DBGBCR: E, PMC=11, BAS=0b0011 */
-	movne	r6, #0x187		/* BAS=0b1100: the upper halfword */
+	movwne	r6, #0x187		/* BAS=0b1100: the upper halfword */
 	b	.Ldabt_step
 .Ldabt_arm:
 	ldr	r2, [r1]
