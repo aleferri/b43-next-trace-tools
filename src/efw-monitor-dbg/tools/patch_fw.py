@@ -10,8 +10,15 @@ lands there.
 Words of the image that change:
 
   +0x00               the reset word, re-aimed at the tracer's trampoline
+                      (left stock with --entry-literal: the live table on
+                      the A20 is at RAM +0x200000, where the reset word is
+                      already consumed before the entry stub runs and a
+                      branch there stops the firmware before host sync)
   +0x0c/+0x10         Prefetch / Data Abort of both vector tables (the one at
   +0x2c/+0x30         +0x20 is the one the startup copies to address 0)
+  entry literal       (with --entry-literal) the literal a startup stub
+                      branches through -> the trampoline; its original
+                      target becomes the trampoline's return address
   heap literal        X -> past the ring
 
 The heap literal is per image. Known images are recognised by their FWID; for
@@ -203,6 +210,13 @@ def main():
     ap.add_argument("--heap-literal", type=lambda x: int(x, 0), default=None,
                     help="file offset of the heap-base literal, for an image "
                          "this script does not know")
+    ap.add_argument("--entry-literal", type=lambda x: int(x, 0), default=None,
+                    metavar="OFF",
+                    help="file offset of a literal the startup branches "
+                         "through instead of the reset vector, for images "
+                         "whose entry bypasses address 0 (e.g. 0xd0 on the "
+                         "A20): redirect it to the trampoline and continue at "
+                         "its original target")
     a = ap.parse_args()
 
     if a.records < 16 or a.records & (a.records - 1):
@@ -244,6 +258,13 @@ def main():
 
     lit_off, x = heap_literal(fw, a.rambase, a.heap_literal)
     fw_entry = bw_decode(word(fw, 0x00), 0x00)
+    entry_lit = a.entry_literal
+    if entry_lit is not None:
+        if not 0 <= entry_lit <= len(fw) - 4:
+            sys.exit("--entry-literal %#x is outside the image" % entry_lit)
+        if entry_lit == lit_off:
+            sys.exit("--entry-literal %#x is the heap literal" % entry_lit)
+        fw_entry = word(fw, entry_lit)
     orig_pabt = bw_decode(word(fw, 0x2C), 0x0C)
     orig_dabt = bw_decode(word(fw, 0x30), 0x10)
 
@@ -284,7 +305,10 @@ def main():
     fw.extend(b"\x00" * (ring + RING_HDR - a.rambase - len(fw)))
 
     struct.pack_into("<I", fw, lit_off, heap)
-    struct.pack_into("<I", fw, 0x00, bw_encode(0x00, base + off["tramp"]))
+    if entry_lit is not None:
+        struct.pack_into("<I", fw, entry_lit, (base + off["tramp"]) | 1)
+    else:
+        struct.pack_into("<I", fw, 0x00, bw_encode(0x00, base + off["tramp"]))
     for voff in (0x0C, 0x2C):
         struct.pack_into("<I", fw, voff, bw_encode(0x0C, base + off["pabt"]))
     for voff in (0x10, 0x30):
@@ -292,7 +316,8 @@ def main():
 
     open(a.outfile, "wb").write(fw)
 
-    print("firmware entry      %#010x" % fw_entry)
+    print("firmware entry      %#010x%s" %
+          (fw_entry, " via literal +%#x" % entry_lit if entry_lit is not None else ""))
     print("original dabt/pabt  %#010x / %#010x" % (orig_dabt, orig_pabt))
     print("tracer              %#010x  (trampoline %#010x)" % (base, base + off["tramp"]))
     print("ring                %#010x  %d records, %d KiB" %
