@@ -22,7 +22,7 @@
  * download opens it once it has started the ARM. The gate is a spinlock held
  * across every BAR2 access, so no reset starts in the middle of one.
  *
- *   insmod efw_monitor_dbg ring=0x312900 d11=0x18001000   (patch_fw.py prints it)
+ *   insmod efw_monitor_dbg ring=0x312960 d11=0x18001000   (patch_fw.py prints it)
  *   cat /sys/kernel/debug/efw_monitor_dbg/trace | nc PC_IP 5000 &
  *   modprobe brcmfmac            (dhd: dhd=1 above, then load dhd)
  *
@@ -589,6 +589,7 @@ static int format_rec(char *buf, u32 seq, const __le32 *raw)
 	struct access a = { '?', '?', -1, -1 };
 	char where[16], vbuf[20], rbuf[8], ibuf[12];
 	bool thumb = pc & 1, t32 = thumb && (insn & 0xffff) >= 0xe800;
+	int last = t->rec_off == R_RECORDS3 ? 14 : 12;	/* EFM3 records SP and LR */
 
 	if (pc == GAP_PC && val2)
 		return scnprintf(buf, LINE_MAX,
@@ -615,11 +616,11 @@ static int format_rec(char *buf, u32 seq, const __le32 *raw)
 
 	format_addr(where, sizeof(where), addr);
 
-	if (a.rt < 0 || a.rt > 12 || a.size == '?') {
+	if (a.rt < 0 || a.rt > last || a.size == '?') {
 		strscpy(vbuf, "--------", sizeof(vbuf));
 		strscpy(rbuf, "-", sizeof(rbuf));
 	} else if (a.size == '8') {
-		if (a.rt2 <= 12)
+		if (a.rt2 <= last)
 			snprintf(vbuf, sizeof(vbuf), "%08x,%08x", val, val2);
 		else
 			snprintf(vbuf, sizeof(vbuf), "%08x,--------", val);

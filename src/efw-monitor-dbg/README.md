@@ -55,8 +55,8 @@ literal (image +0xe6f34); the patcher raises it to the end of the ring.
 ```
 0x311984  X, old heap start; the image's post-link trailer, left as is
 0x311b00  tracer blob
-0x312900  ring header, then 8192 records of 20 bytes (160 KiB)
-0x33a940  new heap start, about 1 MiB of heap left below the top of RAM
+0x312960  ring header, then 8192 records of 20 bytes (160 KiB)
+0x33a9a0  new heap start, about 1 MiB of heap left below the top of RAM
 ```
 
 The ring moves when the tracer grows, so always take `ring=` from what
@@ -179,7 +179,7 @@ On the router, where brcmfmac is already loaded since boot:
 wifi down
 rmmod brcmfmac_bca      # if lsmod lists it: it holds brcmfmac
 rmmod brcmfmac
-insmod efw_monitor_dbg ring=0x312900 d11=0x18001000
+insmod efw_monitor_dbg ring=0x312960 d11=0x18001000
 cat /sys/kernel/debug/efw_monitor_dbg/trace | nc PC_IP 5000 &
 modprobe brcmfmac
 wifi up
@@ -250,6 +250,9 @@ With `--txd` and `--txd-copy`:
 A descriptor line has the engine (`xmt` or `aqm`), the queue, the low half
 of the descriptor's address and its four words. The copy follows the frame's
 last descriptor. Each line takes a slot, so `seq` jumps.
+
+The tracer (ring magic `EFM3`) also records the values of loads and stores
+that use SP or LR (`r13`, `r14`), as the interrupted code saw them.
 
 Traces taken before the gap records (ring magic `EFWM`) say `# dropped N
 records, ring full` when the reader noticed the drops, not where they were:

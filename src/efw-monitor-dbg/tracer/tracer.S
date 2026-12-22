@@ -28,8 +28,9 @@
  *                   +8 R[Rt] after the access    +12 the instruction (both
  *                   halfwords for Thumb-2)       +16 R[Rt2] after the access
  * Rt2 is where LDRD/STRD keep it (hw2[11:8] for Thumb-2, Rt + 1 for ARM),
- * whatever the instruction; Thumb-16 and registers past r12 record 0. The host
- * decodes size, direction and the real Rt and Rt2 from the instruction.
+ * whatever the instruction; Thumb-16 and PC record 0. SP and LR are those of
+ * the interrupted mode. The host decodes size, direction and the real Rt and
+ * Rt2 from the instruction.
  *
  * The tracer's own records have a PC with bits 31:28 set, which no code has:
  *
@@ -428,15 +429,11 @@ pabt:
 	bne	.Lpabt_chain
 
 	ldr	r3, [r7, #S_RT]
-	cmp	r3, #12
-	ite	ls
-	ldrls	r4, [sp, r3, lsl #2]	/* value: R[Rt], as the access left it */
-	movhi	r4, #0			/* Rt is sp/lr/pc: not recorded */
+	bl	regval			/* value: R[Rt], as the access left it */
+	mov	r4, r0
 	ldr	r3, [r7, #S_RT2]
-	cmp	r3, #12
-	ite	ls
-	ldrls	r8, [sp, r3, lsl #2]
-	movhi	r8, #0
+	bl	regval
+	mov	r8, r0
 
 	ldr	r6, [r7, #P_RING]
 	str	r4, [r7, #S_REAL]
@@ -711,6 +708,43 @@ pabt:
 	cpsie	f
 1:	pop	{r0-r12, lr}
 	ldr.w	pc, p_orig_pabt
+
+/* r3: a register number -> r0: its value in the interrupted code; SP and LR
+ * from that code's mode. Clobbers r1, r2. Called from pabt's body only: the
+ * stacked registers are at sp. */
+regval:
+	cmp	r3, #12
+	bhi	1f
+	ldr	r0, [sp, r3, lsl #2]
+	bx	lr
+1:	movs	r0, #0
+	cmp	r3, #14
+	bhi	9f			/* PC */
+	mrs	r1, spsr
+	and	r1, r1, #0x1f
+	cmp	r1, #0x10		/* User: System's registers */
+	it	eq
+	moveq	r1, #0x1f
+	cmp	r1, #0x1f
+	beq	2f
+	cmp	r1, #0x11		/* FIQ, IRQ, Supervisor */
+	blo	9f
+	cmp	r1, #0x13
+	bls	2f
+	cmp	r1, #0x1b		/* Undefined; not Abort, Monitor or Hyp */
+	bne	9f
+2:	mrs	r2, cpsr
+	bic	r0, r2, #0x1f
+	orr	r0, r0, r1
+	msr	cpsr_c, r0
+	isb
+	cmp	r3, #13
+	ite	eq
+	moveq	r0, sp
+	movne	r0, lr
+	msr	cpsr_c, r2
+	isb
+9:	bx	lr
 
 /* -> r0: 1 a store of one register, 2 a load of one, 0 anything else
  * (LDRD, STRD, LDM, STM). Clobbers r1, r2. */
