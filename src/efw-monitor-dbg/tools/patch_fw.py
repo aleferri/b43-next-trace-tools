@@ -55,7 +55,8 @@ def read_offsets(path):
     off = dict(l.split("=", 1) for l in text.split() if "=" in l)
     need = ("tramp", "dabt", "pabt", "p_watch", "p_watch_end", "p_ring",
             "p_ring_mask", "p_orig_dabt", "p_orig_pabt", "p_fw_entry",
-            "p_skip_sel", "p_block", "p_ovr", "p_ovr_end")
+            "p_skip_sel", "p_block", "p_ovr", "p_ovr_end",
+            "p_stack_top", "stack_top")
     try:
         return {k: int(off[k], 0) for k in need}
     except KeyError as e:
@@ -291,6 +292,7 @@ def main():
         struct.pack_into("<II", blob, off["p_watch"] + 8 * i, wbase, wcr)
     put("p_ring", ring)
     put("p_ring_mask", a.records - 1)
+    put("p_stack_top", base + off["stack_top"])
     put("p_orig_dabt", orig_dabt | 1)
     put("p_orig_pabt", orig_pabt | 1)
     put("p_fw_entry", fw_entry | 1)

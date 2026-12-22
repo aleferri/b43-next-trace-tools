@@ -82,6 +82,7 @@
 	.equ S_REAL,		232
 	.equ S_OVR,		236
 	.equ S_POVR,		240
+	.equ P_STACK_TOP,	244	/* absolute Abort stack, filled by patcher */
 
 	.equ O_ADDR,		0	/* the load's address; 0 ends the table */
 	.equ O_SEL,		4	/* select address, 0 for none */
@@ -116,7 +117,7 @@
 _start:
 	.global params, p_ring, p_ring_mask
 	.global p_orig_dabt, p_orig_pabt, p_fw_entry, p_watch, p_watch_end
-	.global p_skip_sel, p_block, p_ovr, p_ovr_end
+	.global p_skip_sel, p_block, p_ovr, p_ovr_end, p_stack_top, stack_top
 params:		.word 0x324d4645	/* 'EFM2'; the patcher fills the rest */
 p_ring:		.word 0			/* ring header, absolute */
 p_ring_mask:	.word 0			/* records - 1 */
@@ -142,10 +143,24 @@ p_ovr_end:
 		.word 0			/* S_REAL    the value the access left in R[Rt] */
 		.word 0			/* S_OVR     rule number + 1 that replaced it, 0: none */
 		.word 0			/* S_POVR    overridden, not recorded, since the last record */
+p_stack_top:	.word 0			/* absolute stack_top, filled by patcher */
 
 	.align 3
 	.space 128
 stack_top:
+
+/* The stock handlers clobber SP_abt while building their SVC exception frame,
+ * and the patched vectors are live before tramp's one-time stack setup. Load
+ * our stack pointer directly from its absolute parameter on every entry. This
+ * preserves r0-r12 and NZCV and needs no usable Abort stack before the push.
+ */
+	.macro abort_entry pc_bias
+	cpsid	if
+.Lload_sp\@:
+	ldr.w	sp, [pc, #(p_stack_top - .Lload_sp\@ - \pc_bias)]
+	push	{r0-r12}
+	adr	r7, params
+	.endm
 
 /* The reset word branches here before the firmware's startup, which sets up
  * the FIQ, IRQ and SVC stacks but not Abort's: the handlers use this one. */
@@ -231,9 +246,7 @@ tramp:
 	.global dabt
 	.type dabt, %function
 dabt:
-	cpsid	if
-	push	{r0-r12}
-	adr	r7, params
+	abort_entry 4			/* LDR at ...0: literal PC is instruction + 4 */
 	mrc	p15, 0, r0, c5, c0, 0	/* DFSR */
 	and	r1, r0, #0xf
 	ubfx	r2, r0, #10, #1
@@ -336,9 +349,7 @@ dabt:
 	.global pabt
 	.type pabt, %function
 pabt:
-	cpsid	if
-	push	{r0-r12}
-	adr	r7, params
+	abort_entry 2			/* LDR at ...2: literal PC is instruction + 2 */
 	mrc	p15, 0, r0, c5, c0, 1	/* IFSR */
 	and	r1, r0, #0xf
 	ubfx	r2, r0, #10, #1

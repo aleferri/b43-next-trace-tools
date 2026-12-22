@@ -74,7 +74,8 @@ uc.hook_add(UC_HOOK_CODE, hook)
 def setup(skip_sel, block, records, rules=()):
     for k, v in (("p_ring", RING), ("p_ring_mask", records - 1),
                  ("p_fw_entry", CODE | 1), ("p_skip_sel", skip_sel),
-                 ("p_block", block)):
+                 ("p_block", block),
+                 ("p_stack_top", BASE + OFF["stack_top"])):
         p32(BASE + OFF[k], v)
     # rules: (addr, sel, selmask, selval, keep, add, or); the latch is tramp's
     uc.mem_write(BASE + OFF["p_ovr"], bytes(OFF["p_ovr_end"] - OFF["p_ovr"]))
@@ -105,7 +106,7 @@ def access(code, insn, addr, regs, arm=False):
     # Data Abort taken from SVC, interrupts enabled
     uc.reg_write(UC_ARM_REG_CPSR, 0x17 | 0xc0)
     uc.reg_write(UC_ARM_REG_SPSR, 0x13 | spsr_t)
-    uc.reg_write(UC_ARM_REG_SP, STACK)
+    uc.reg_write(UC_ARM_REG_SP, 0xdead0000)  # entries must re-establish SP_abt
     uc.reg_write(UC_ARM_REG_LR, code + 8)
     uc.emu_start(BASE + OFF["dabt"] | 1, code)
     bp = state["dbg"][(14, 0, 0, 0, 4)]
@@ -116,7 +117,7 @@ def access(code, insn, addr, regs, arm=False):
         uc.reg_write(UC_ARM_REG_R0 + i, v)
     uc.reg_write(UC_ARM_REG_SPSR, spsr)
     uc.reg_write(UC_ARM_REG_CPSR, 0x17 | 0xc0)
-    uc.reg_write(UC_ARM_REG_SP, STACK)
+    uc.reg_write(UC_ARM_REG_SP, 0xdead0000)  # entries must re-establish SP_abt
     uc.reg_write(UC_ARM_REG_LR, nxt + 4)
     uc.emu_start(BASE + OFF["pabt"] | 1, nxt)
     return [uc.reg_read(UC_ARM_REG_R0 + i) for i in range(13)]
