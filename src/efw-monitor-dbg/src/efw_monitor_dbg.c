@@ -10,7 +10,9 @@
  * the record; the next record it keeps comes after a gap record, which says
  * how many were dropped there, and how many the patch told it to skip.
  * When the patch told it to change the value a load gives the firmware, an
- * override record follows the access's record, with the real value.
+ * override record follows the access's record, with the real value. An EFM3
+ * tracer can also record the d11 transmit descriptors the firmware posts and
+ * copies of the frames' headers.
  *
  * BAR2 is touched only while the chip can answer. brcmfmac resets it only in
  * probe and remove, which hold the device lock: BAR2 is read with that lock
@@ -20,7 +22,7 @@
  * download opens it once it has started the ARM. The gate is a spinlock held
  * across every BAR2 access, so no reset starts in the middle of one.
  *
- *   insmod efw_monitor_dbg ring=0x312180 d11=0x18001000   (patch_fw.py prints it)
+ *   insmod efw_monitor_dbg ring=0x312960 d11=0x18001000   (patch_fw.py prints it)
  *   cat /sys/kernel/debug/efw_monitor_dbg/trace | nc PC_IP 5000 &
  *   modprobe brcmfmac            (dhd: dhd=1 above, then load dhd)
  *
@@ -49,6 +51,7 @@
 #define DRV "efw_monitor_dbg"
 
 #define RING_MAGIC	0x324d4645u	/* 'EFM2' */
+#define RING_MAGIC3	0x334d4645u	/* 'EFM3': one more header word, more kinds */
 
 /* Ring header, as tracer/tracer.S lays it out. */
 #define R_MAGIC		0x00
@@ -64,11 +67,17 @@
 #define R_WAITMAX	0x28
 #define R_OVERRIDES	0x2c
 #define R_RECORDS	0x30
+#define R_TXD_LOST	0x30	/* EFM3: descriptors and frame copies not recorded */
+#define R_RECORDS3	0x34
 #define REC_WORDS	5
 #define REC_BYTES	(REC_WORDS * 4)
 #define MAX_RECORDS	(1u << 20)
 #define GAP_PC		0xffffffffu	/* a gap record: dropped, skipped, select, overridden */
 #define OVR_PC		0xfffffffeu	/* an override record: address, real, new, rule */
+#define KIND(pc)	((pc) >> 24)	/* EFM3, these: */
+#define KIND_DESC	0xfe		/* a DMA descriptor: engine, queue, address */
+#define KIND_COPY	0xfc		/* a frame copy: reason, bytes */
+#define KIND_BYTES	0xfd		/* 16 bytes of it */
 
 #define BATCH		1024	/* records per read() */
 #define CHUNK		64	/* per hold of the chip: with dhd, interrupts are off */
@@ -98,8 +107,8 @@ struct tracer {
 	struct pci_dev *pdev;
 	resource_size_t bar2, bar2_len;
 	void __iomem *hdr;	/* the ring, mapped to the end of BAR2 */
-	void __iomem *recs;
 	u32 nrec;
+	u32 rec_off;		/* R_RECORDS or R_RECORDS3, by the magic */
 	u32 tail_seen;		/* the tail last written; the firmware resets it on boot */
 	bool tail_known;
 	struct dentry *dir;
@@ -407,14 +416,24 @@ static void chip_put(void)
 		device_unlock(&t->pdev->dev);
 }
 
-static int set_records(u32 mask)
+/* The layout of the ring the firmware published, from its magic */
+static int set_records(u32 magic)
 {
-	u32 n = mask + 1;
+	u32 mask, n, off;
 
+	if (magic == RING_MAGIC)
+		off = R_RECORDS;
+	else if (magic == RING_MAGIC3)
+		off = R_RECORDS3;
+	else
+		return -EINVAL;
+	mask = ioread32(t->hdr + R_MASK);
+	n = mask + 1;
 	if (!n || (n & mask) || n > MAX_RECORDS ||
-	    ring + R_RECORDS + (u64)n * REC_BYTES > t->bar2_len)
+	    ring + off + (u64)n * REC_BYTES > t->bar2_len)
 		return -EINVAL;
 	t->nrec = n;
+	t->rec_off = off;
 	return 0;
 }
 
@@ -532,7 +551,36 @@ static void format_addr(char *where, size_t len, u32 addr)
 		snprintf(where, len, "%08x", addr);
 }
 
-/* seq pc state addr op value rt insn; gap and override records as comments */
+/* Why a frame copy has no 802.11 header: tracer.S's TXC_* */
+static const char * const copy_reason[] = {
+	"ok", "noram", "flen", "fc", "split",
+};
+
+/* The EFM3 kinds of the tracer's own records */
+static int format_efm3(char *buf, const __le32 *raw)
+{
+	u32 pc = le32_to_cpu(raw[0]), w1 = le32_to_cpu(raw[1]);
+	u32 w2 = le32_to_cpu(raw[2]), w3 = le32_to_cpu(raw[3]);
+	u32 w4 = le32_to_cpu(raw[4]), r = (pc >> 16) & 0xff;
+
+	if (KIND(pc) == KIND_DESC)
+		return scnprintf(buf, LINE_MAX,
+				 "# txd: %s q%02u %04x: %08x %08x %08x %08x\n",
+				 pc & BIT(23) ? "aqm" : "xmt", (pc >> 16) & 0x7f,
+				 pc & 0xffff, w1, w2, w3, w4);
+	if (KIND(pc) == KIND_COPY)
+		return scnprintf(buf, LINE_MAX,
+				 "# txcopy: %u bytes, %s, flen %u, mpdu %d, fc %04x hdr %u, desc %08x\n",
+				 pc & 0xffff, r < ARRAY_SIZE(copy_reason) ? copy_reason[r] : "?",
+				 w1, (int)w2, w3 & 0xffff, w3 >> 16, w4);
+	if (KIND(pc) == KIND_BYTES)
+		return scnprintf(buf, LINE_MAX, "# txbytes: +%03x %16ph\n",
+				 pc & 0xffff, &raw[1]);
+	return scnprintf(buf, LINE_MAX, "# unknown record %08x %08x %08x %08x %08x\n",
+			 pc, w1, w2, w3, w4);
+}
+
+/* seq pc state addr op value rt insn; the tracer's own records as comments */
 static int format_rec(char *buf, u32 seq, const __le32 *raw)
 {
 	u32 pc = le32_to_cpu(raw[0]), addr = le32_to_cpu(raw[1]);
@@ -541,6 +589,7 @@ static int format_rec(char *buf, u32 seq, const __le32 *raw)
 	struct access a = { '?', '?', -1, -1 };
 	char where[16], vbuf[20], rbuf[8], ibuf[12];
 	bool thumb = pc & 1, t32 = thumb && (insn & 0xffff) >= 0xe800;
+	int last = t->rec_off == R_RECORDS3 ? 14 : 12;	/* EFM3 records SP and LR */
 
 	if (pc == GAP_PC && val2)
 		return scnprintf(buf, LINE_MAX,
@@ -556,6 +605,8 @@ static int format_rec(char *buf, u32 seq, const __le32 *raw)
 				 "# override: rule %u, %s real %08x, given %08x\n",
 				 val2, where, val, insn);
 	}
+	if (t->rec_off == R_RECORDS3 && pc >= 0xf0000000u)
+		return format_efm3(buf, raw);
 	if (!thumb)
 		decode_arm(insn, &a);
 	else if (t32)
@@ -565,11 +616,11 @@ static int format_rec(char *buf, u32 seq, const __le32 *raw)
 
 	format_addr(where, sizeof(where), addr);
 
-	if (a.rt < 0 || a.rt > 12 || a.size == '?') {
+	if (a.rt < 0 || a.rt > last || a.size == '?') {
 		strscpy(vbuf, "--------", sizeof(vbuf));
 		strscpy(rbuf, "-", sizeof(rbuf));
 	} else if (a.size == '8') {
-		if (a.rt2 <= 12)
+		if (a.rt2 <= last)
 			snprintf(vbuf, sizeof(vbuf), "%08x,%08x", val, val2);
 		else
 			snprintf(vbuf, sizeof(vbuf), "%08x,--------", val);
@@ -604,7 +655,8 @@ static void read_recs(__le32 (*dst)[REC_WORDS], u32 first, u32 n)
 
 	for (i = 0; i < n; i++, first = (first + 1) & (t->nrec - 1))
 		for (w = 0; w < REC_WORDS; w++)
-			dst[i][w] = cpu_to_le32(ioread32(t->recs + first * REC_BYTES + w * 4));
+			dst[i][w] = cpu_to_le32(ioread32(t->hdr + t->rec_off +
+							  first * REC_BYTES + w * 4));
 }
 
 /* Up to CHUNK records, formatted at t->buf + *len within @room; how many. */
@@ -614,8 +666,7 @@ static u32 drain_chunk(size_t room, size_t *len)
 
 	if (chip_get())
 		return 0;
-	if (ioread32(t->hdr + R_MAGIC) != RING_MAGIC ||
-	    set_records(ioread32(t->hdr + R_MASK)))
+	if (set_records(ioread32(t->hdr + R_MAGIC)))
 		goto out;
 
 	head = ioread32(t->hdr + R_HEAD);
@@ -688,7 +739,7 @@ static const struct file_operations trace_fops = {
 static int status_show(struct seq_file *m, void *v)
 {
 	u32 magic, head, tail, dropped, mask, step, dscr, auth;
-	u32 skipped, waits, waitmax, overrides;
+	u32 skipped, waits, waitmax, overrides, txd_lost = 0;
 	const char *why;
 
 	seq_printf(m, "device   %s\nring     %#x\n", pci_name(t->pdev), ring);
@@ -717,10 +768,12 @@ static int status_show(struct seq_file *m, void *v)
 	waits = ioread32(t->hdr + R_WAITS);
 	waitmax = ioread32(t->hdr + R_WAITMAX);
 	overrides = ioread32(t->hdr + R_OVERRIDES);
+	if (magic == RING_MAGIC3)
+		txd_lost = ioread32(t->hdr + R_TXD_LOST);
 	chip_put();
 	mutex_unlock(&t->lock);
 
-	if (magic != RING_MAGIC) {
+	if (magic != RING_MAGIC && magic != RING_MAGIC3) {
 		seq_printf(m, "magic    %#010x -- not the patched firmware, or it has not booted yet\n",
 			   magic);
 		return 0;
@@ -730,6 +783,9 @@ static int status_show(struct seq_file *m, void *v)
 	seq_printf(m, "skipped  %u\nwaits    %u, the longest %u polls\n",
 		   skipped, waits, waitmax);
 	seq_printf(m, "override %u loads given another value\n", overrides);
+	if (magic == RING_MAGIC3)
+		seq_printf(m, "txd lost %u descriptors or frame copies not recorded\n",
+			   txd_lost);
 	seq_printf(m, "monitor  %s (DBGDSCRext %#010x)\n",
 		   (dscr & BIT(15)) ? "on" : "OFF -- MDBGen did not stick", dscr);
 	seq_printf(m, "debug    invasive NS:%s S:%s (DBGAUTHSTATUS %#010x)\n",
@@ -784,7 +840,7 @@ static int __init efw_monitor_dbg_init(void)
 	}
 	t->bar2 = pci_resource_start(t->pdev, 2);
 	t->bar2_len = pci_resource_len(t->pdev, 2);
-	if (ring + R_RECORDS > t->bar2_len) {
+	if (ring + R_RECORDS3 > t->bar2_len) {
 		pr_err(DRV ": ring %#x is past the end of BAR2\n", ring);
 		goto err;
 	}
@@ -794,7 +850,6 @@ static int __init efw_monitor_dbg_init(void)
 		rc = -ENOMEM;
 		goto err;
 	}
-	t->recs = t->hdr + R_RECORDS;
 
 	if (dhd) {
 		rc = dhd_hook_init();
