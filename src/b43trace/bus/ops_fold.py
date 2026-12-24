@@ -40,6 +40,11 @@ def parse(path):
         yield Op(float(m.group(1)), m.group(3), kv, m.group(4))
 
 
+def fn(op):
+    """The function of the access, in the captures that know it (wlmmio2ops)."""
+    return f" fn={op.kv['fn']}" if "fn" in op.kv else ""
+
+
 def hx(kv, k):
     return int(kv[k], 16) if k in kv else None
 
@@ -58,7 +63,7 @@ def fold(ops):
             rd, wr = hx(op.kv, "val"), hx(nxt.kv, "val")
             mask = rd ^ wr
             space = op.cls[:3]
-            out.append((op.ts, f"{space}.MOD addr={op.kv['addr']} val=0x{wr & mask:04x} mask=0x{mask:04x}"))
+            out.append((op.ts, f"{space}.MOD addr={op.kv['addr']} val=0x{wr & mask:04x} mask=0x{mask:04x}{fn(op)}"))
             if space == "RAD":
                 out.append((op.ts, op.raw_line()))
                 out.append((nxt.ts, nxt.raw_line()))
@@ -67,7 +72,7 @@ def fold(ops):
         if op.cls == "REG.RD" and op.kv.get("off") == "0x0120" and nxt and nxt.cls == "MAC.MCTRL":
             rd, wr = hx(op.kv, "val"), hx(nxt.kv, "val")
             mask = rd ^ wr
-            out.append((nxt.ts, f"MAC.MCTRL val=0x{wr & mask:08x} mask=0x{mask:08x}"))
+            out.append((nxt.ts, f"MAC.MCTRL val=0x{wr & mask:08x} mask=0x{mask:08x}{fn(op)}"))
             i += 2
             continue
         if op.cls == "PHY.WR" and hx(op.kv, "addr") == TBL_ID and nxt \
@@ -83,7 +88,7 @@ def fold(ops):
                 j += 1
             if kind:
                 n = ports[0xf] if ports[0xf] else ports[0x11]
-                out.append((op.ts, f"TBL.{kind[-2:]} id={op.kv['val']} off={nxt.kv['val']} len={n}"))
+                out.append((op.ts, f"TBL.{kind[-2:]} id={op.kv['val']} off={nxt.kv['val']} len={n}{fn(op)}"))
         out.append((op.ts, op.raw_line()))
         i += 1
     return out
@@ -182,7 +187,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("mode", choices=["fold", "report"])
-    ap.add_argument("trace", help="output of mmio2ops.py")
+    ap.add_argument("trace", help="output of mmio2ops or wlmmio2ops")
     ap.add_argument("-o", "--out")
     args = ap.parse_args()
     out = open(args.out, "w") if args.out else sys.stdout

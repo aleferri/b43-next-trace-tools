@@ -36,7 +36,7 @@ RE_MARKER = re.compile(r"^-+(/?)(FN|BLK):(\S+?)-+$")
 
 _HEX = re.compile(r"0x0*([0-9a-fA-F]+)")
 _GPIO_OUTEN = re.compile(r"^GPIO\.OUTEN\b")
-_OP_METADATA = re.compile(r"\s+(ret|a5|a6|sel|reg)=\S+")
+_OP_METADATA = re.compile(r"\s+(ret|a5|a6|sel|reg|fn)=\S+")
 _PHY_AND_OR = re.compile(r"PHY\.(AND|OR)\s+addr=(\S+)\s+val=(\S+)")
 _SET_CLR = re.compile(r"\s*\((set|clr)[^)]*\)")
 _ADDR = re.compile(r"\baddr=(0x[0-9a-fA-F]+)")
@@ -70,7 +70,8 @@ def norm(op):
     decoded without it and the DSL ones and the integration harness carry it,
     and on the offset-in-bytes form of the address it adds nothing. And so is
     `reg=`, the register name mmio2ops appends for the
-    reader: the offset already says which register it is.
+    reader: the offset already says which register it is, and `fn=`, the
+    function wlmmio2ops names for each access.
     """
     op = " ".join(op.split())
     op = _GPIO_OUTEN.sub("GPIO.OE", op)

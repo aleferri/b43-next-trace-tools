@@ -70,6 +70,10 @@ needed by hand for a gate. The comparison itself is `test/unit/compare.py`
   config writes: there it is known, and the other cores' accesses are
   `CORE.*`. `--erom` lists the cores, `--srom` writes the SROM words.
   A 32-bit shared-memory access is split low half first.
+- **wlmmio2ops** decodes the records of `wl-mmio-patch`, one radio of a BCA
+  SoC at a time, into the same vocabulary, with the function that made each
+  access (`fn=`). The cores come from the EROM the driver read. The ones
+  other than D11 and chipcommon are `CORE.*` with their id.
 - **ops-fold** `fold` rebuilds accessor-level ops from their bus footprint
   (the MOD mask as `rd ^ wr` is a lower bound); `report` lists window moves,
   polls, interrupt reasons, DMA activity and pauses.
@@ -166,7 +170,8 @@ Under `device/`, each with its README:
 - `wl-mmio-patch/`: the same accesses on the BCA ARM SoCs, from a copy of
   `wl.ko` and `hnd.ko` with each inline access patched into a call to its
   `wlmmio.ko`; `tools/` has the patcher, the decoder (which also writes
-  **decode-wl-mmio**'s records) and the host checks.
+  **decode-wl-mmio**'s records) and the host checks. **wlmmio2ops** turns its
+  records into ops.
 - `wl-cc-dump/`: the ChipCommon PMU state of a running device, in `dmesg`.
 - `devmem/`: `mempeek.c`, `pcicfg.c`, `memfind.c`, static helpers over
   `/dev/mem` and `/proc/bus/pci` (read MMIO, repoint `BAR0_WIN` onto
