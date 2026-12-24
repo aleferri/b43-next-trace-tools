@@ -108,7 +108,7 @@ the radios first: they are the large MAP records.
 grep ' MAP ' trace.txt | sort -u -k5,5 | head
 # 12000001000 #5 cpu0 MAP phys=0x90000000 size=0xc00000 va=0xe1000000 ...
 
-pip install -e '../..[elf]'      # b43trace, from the top of this repository
+pip install -e '../..[elf]'      # b43trace, from this directory
 b43trace wlmmio2ops trace.bin --radio 0x90000000 --erom     # the cores of that radio
 b43trace wlmmio2ops trace.bin --radio 0x90000000 \
     --sites wl-sites.tsv --sites hnd-sites.tsv -o ops-wl0.txt
@@ -148,8 +148,8 @@ That capture was taken with a scanner that did not yet have the two last
 kinds of site above (the loads a few instructions before their barrier, and
 the accesses through the `ioremap()` pointer). With them the scanner finds
 3975 sites in `wl` and 348 in `hnd`, 11 and 7 more than before. I have run
-those too, for a bring-up of both radios, traffic with a station, and channel
-changes. The bring-up is 3.5 million records with none dropped, and it has the
+those too, for a bring-up of both radios, traffic with a station, and more
+bring-ups on other channels. The first is 3.5 million records with none dropped, and it has the
 whole EROM and the writes of `si_backplane_access`, which the first one missed.
 
 ## Checks
@@ -161,9 +161,8 @@ make -C tools check MODULE=wl.ko
 runs `test_ops.py` (a small capture made there, through `wlmmio_decode.py`,
 `wlmmio2ops` and `ops-fold`), builds and runs `test_cond` (the condition codes
 against the ARM ARM's table, 240 cases), then on every patchable site of the
-module compares
-`mmioscan.py`'s decode with capstone's (`check_decode.py`) and the C decode
-in `wlmmio_insn.h` with the addresses capstone's operands give, on random
+module compares `mmioscan.py`'s decode with capstone's (`check_decode.py`) and
+the C decode in `wlmmio_insn.h` with the addresses capstone's operands give, on random
 register values (`test_insn.py | ./test_insn`). The Python side needs
 capstone and pyelftools.
 
