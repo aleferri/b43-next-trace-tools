@@ -105,6 +105,12 @@ needed by hand for a gate. The comparison itself is `test/unit/compare.py`
   written to template RAM: the bytes in front of the frame raw, then header,
   fixed fields and elements (SSID, DS, TIM, HT and VHT operation decoded).
 
+## Air captures
+
+- **air-frames** lists the frames of one BSS in a radiotap pcap, with the DTIM
+  count, the group bit and one station's bit of every beacon's TIM, to follow
+  power save.
+
 ## Analysis
 
 - **fn-map**: `coverage` (ops found per port function, and the gaps), `span`,
