@@ -172,6 +172,8 @@ Under `device/`, each with its README:
   `wlmmio.ko`; `tools/` has the patcher, the decoder (which also writes
   **decode-wl-mmio**'s records) and the host checks. **wlmmio2ops** turns its
   records into ops.
+- `pcsamp/`: a sampling CPU profiler for ARM kernels without perf, and the
+  script that turns its samples into a profile.
 - `wl-cc-dump/`: the ChipCommon PMU state of a running device, in `dmesg`.
 - `devmem/`: `mempeek.c`, `pcicfg.c`, `memfind.c`, static helpers over
   `/dev/mem` and `/proc/bus/pci` (read MMIO, repoint `BAR0_WIN` onto
