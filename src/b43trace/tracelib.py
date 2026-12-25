@@ -36,7 +36,9 @@ RE_MARKER = re.compile(r"^-+(/?)(FN|BLK):(\S+?)-+$")
 
 _HEX = re.compile(r"0x0*([0-9a-fA-F]+)")
 _GPIO_OUTEN = re.compile(r"^GPIO\.OUTEN\b")
-_OP_METADATA = re.compile(r"\s+(ret|a5|a6|sel|reg)=\S+")
+_OP_METADATA = re.compile(r"\s+(ret|a5|a6|reg)=\S+")
+# sel= of shared memory: 0x10000, or 0 from the 7.14.43 hooks (SHM only)
+_SHM_SEL = re.compile(r"\s+sel=0[xX]0*(?:10000)?(?=\s|$)")
 _PHY_AND_OR = re.compile(r"PHY\.(AND|OR)\s+addr=(\S+)\s+val=(\S+)")
 _SET_CLR = re.compile(r"\s*\((set|clr)[^)]*\)")
 _ADDR = re.compile(r"\baddr=(0x[0-9a-fA-F]+)")
@@ -66,15 +68,17 @@ def norm(op):
 
     The `ret=`/`a5=`/`a6=` suffix of the read hooks is also dropped: those are
     arguments of the tracer, not of the op, and the harness stubs do not model
-    them. So is `sel=`, the shared-memory routing: the d6220 captures were
-    decoded without it and the DSL ones and the integration harness carry it,
-    and on the offset-in-bytes form of the address it adds nothing. And so is
-    `reg=`, the register name mmio2ops appends for the
-    reader: the offset already says which register it is.
+    them. So is `reg=`, the register name mmio2ops appends for the reader:
+    the offset already says which register it is. `sel=`, the object space,
+    is dropped only where it names shared memory (0x10000, or 0 from the
+    7.14.43 hooks, which cover that space only): the d6220 captures were
+    decoded without it. Any other space keeps it, or scratch word 3 and
+    shared 0x000c, both addr=0x000c in the wl-diag form, would be one op.
     """
     op = " ".join(op.split())
     op = _GPIO_OUTEN.sub("GPIO.OE", op)
     op = _OP_METADATA.sub("", op)
+    op = _SHM_SEL.sub("", op)
     op = _HEX.sub(lambda m: "0x" + m.group(1).lower(), op)
     m = _PHY_AND_OR.match(op)
     if m:
