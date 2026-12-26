@@ -1,17 +1,19 @@
 # Host checks of the emulator's decode.
 #
-#   make check                   the condition codes, against the ARM ARM table
+#   make check                   the decoders on a made up capture, and the
+#                                condition codes, against the ARM ARM table
 #   make check MODULE=wl.ko      also, on every patchable site of a module:
 #                                mmioscan.py's decode against capstone, and
 #                                wlmmio_insn.h against capstone's addresses
 #
-# The Python side needs capstone and pyelftools.
+# The checks of a module need capstone and pyelftools.
 
 CFLAGS ?= -O2 -Wall -Wextra
 CFLAGS += -I..
 PYTHON ?= python3
 
 check: test_cond test_insn
+	$(PYTHON) test_ops.py
 	./test_cond
 ifneq ($(MODULE),)
 	$(PYTHON) check_decode.py $(MODULE)
