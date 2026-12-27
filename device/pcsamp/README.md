@@ -10,7 +10,8 @@ or user space. `tools/pcprof.py` turns that into a profile on the host.
 ## Needs
 
 - a 32-bit ARM kernel with debugfs and high resolution timers. I built and ran
-  it on 6.12; the timer calls it uses are gone in much newer kernels;
+  it on 6.12 and 6.18 (from 6.15 on it uses hrtimer_setup(), which replaced
+  hrtimer_init());
 - the kernel's build tree, configured as the one on the router;
 - root on the router, and Python 3 on the host.
 
