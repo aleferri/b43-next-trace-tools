@@ -12,6 +12,7 @@
 #include <linux/debugfs.h>
 #include <linux/hrtimer.h>
 #include <linux/module.h>
+#include <linux/version.h>
 #include <linux/mutex.h>
 #include <linux/sched.h>
 #include <linux/smp.h>
@@ -145,9 +146,14 @@ static int __init pcsamp_init(void)
 		struct pcsamp_cpu *c = &per_cpu(cpus, cpu);
 
 		c->buf = all + per_cpu_max * i++;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 15, 0)
+		hrtimer_setup(&c->timer, pcsamp_tick, CLOCK_MONOTONIC,
+			      HRTIMER_MODE_REL_PINNED_HARD);
+#else
 		hrtimer_init(&c->timer, CLOCK_MONOTONIC,
 			     HRTIMER_MODE_REL_PINNED_HARD);
 		c->timer.function = pcsamp_tick;
+#endif
 	}
 	dir = debugfs_create_dir("pcsamp", NULL);
 	debugfs_create_file("ctl", 0200, dir, NULL, &ctl_fops);
