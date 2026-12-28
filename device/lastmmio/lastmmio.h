@@ -16,7 +16,8 @@
 
 void __iomem *lastmmio_note(const volatile void __iomem *io, u32 val,
 			    bool write);
-void lastmmio_done(void __iomem *entry, u32 val);
+void lastmmio_done(void __iomem *entry, const volatile void __iomem *io,
+		   u32 val);
 
 #ifndef LASTMMIO_MODULE
 
@@ -30,7 +31,7 @@ static __always_inline type lastmmio_##name(const volatile void __iomem *io) \
 	void __iomem *entry = lastmmio_note(io, LASTMMIO_PENDING, false); \
 	type val = name((void __iomem *)io);				\
 									\
-	lastmmio_done(entry, val);					\
+	lastmmio_done(entry, io, val);					\
 	return val;							\
 }
 

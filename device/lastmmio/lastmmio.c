@@ -15,6 +15,7 @@
 #define LASTMMIO_MODULE
 #include "lastmmio.h"
 
+#include <linux/irqflags.h>
 #include <linux/jiffies.h>
 #include <linux/mm.h>
 #include <linux/module.h>
@@ -61,29 +62,42 @@ void __iomem *lastmmio_note(const volatile void __iomem *io, u32 val,
 {
 	u32 at = (lastmmio_phys(io) & ~LASTMMIO_WRITE_BIT) |
 		 (write ? LASTMMIO_WRITE_BIT : 0);
-	struct lastmmio_cpu *c = raw_cpu_ptr(&lastmmio_cpus);
-	void __iomem *part = lastmmio_mem +
-			     raw_smp_processor_id() * lastmmio_part, *entry;
+	void __iomem *part, *entry;
+	struct lastmmio_cpu *c;
+	unsigned long flags;
 
+	/* One access, one place: not another CPU's, not an interrupt's */
+	local_irq_save(flags);
+	c = this_cpu_ptr(&lastmmio_cpus);
 	/* A loop that polls does not push out what came before it */
 	if (c->at != at) {
 		c->at = at;
 		c->place = (c->place + 1) % lastmmio_ring;
 	}
+	part = lastmmio_mem + smp_processor_id() * lastmmio_part;
 	entry = part + LASTMMIO_HEAD + c->place * LASTMMIO_ENTRY;
 	__raw_writel(at, entry);
 	__raw_writel(val, entry + 4);
 	__raw_writel(jiffies_to_msecs(jiffies - INITIAL_JIFFIES), part + 4);
 	__raw_writel(LASTMMIO_MARK | c->place, part);
+	local_irq_restore(flags);
 	/* All of it has to be there before the access starts */
 	mb();
 	return entry;
 }
 EXPORT_SYMBOL_GPL(lastmmio_note);
 
-void lastmmio_done(void __iomem *entry, u32 val)
+/* What a read got; its place may have gone to another access meanwhile */
+void lastmmio_done(void __iomem *entry, const volatile void __iomem *io,
+		   u32 val)
 {
-	__raw_writel(val, entry + 4);
+	u32 at = lastmmio_phys(io) & ~LASTMMIO_WRITE_BIT;
+	unsigned long flags;
+
+	local_irq_save(flags);
+	if (__raw_readl(entry) == at)
+		__raw_writel(val, entry + 4);
+	local_irq_restore(flags);
 }
 EXPORT_SYMBOL_GPL(lastmmio_done);
 
