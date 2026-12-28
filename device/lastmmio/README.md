@@ -37,6 +37,11 @@ make ... KCFLAGS="-include /path/to/lastmmio/lastmmio.h" \
 	KBUILD_EXTRA_SYMBOLS=/path/to/lastmmio/Module.symvers
 ```
 
+If the driver reaches its registers through functions of another module, that
+module has to be built with the header too. b43-next with
+`B43_NEXT_KERNEL_BUS=y` goes through the kernel's bcma, so on its own it leaves
+the memory empty.
+
 ## Use
 
 ```sh
