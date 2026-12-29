@@ -343,6 +343,15 @@ saving r0-r12 (and LR on Prefetch Abort), because the stock abort stubs clobber
 stack setup. The 16-record and larger-ring images share the same r17
 abort-vector and CP14 bytes.
 
+The A20 also needs the trampoline and Abort entries in the early r17 code
+region. Putting the larger EFM3 scratch state before the Abort stack moved
+those entries from `0x178`/`0x2a2`/`0x3a4` to `0x490`/`0x5c0`/`0x6c4`, and
+the firmware then failed its native boot abort before publishing the DHD
+shared-area address. The scratch state therefore follows `pabt`; the current
+`tramp`/`dabt`/`pabt` offsets are `0x178`/`0x2a8`/`0x3ac`. Keep both Abort
+entries below `0x400`: `A20_LAYOUT=1` in `emu_chain_test.py` enforces this
+while running the handlers at the A20 blob base.
+
 This needs an ARM (no `THUMB2_KERNEL`) or AArch64 kernel before 4.5 with
 writable module text (no `DEBUG_SET_MODULE_RONX`) and `KALLSYMS`; no kprobes.
 A first instruction is moved only if it is a `push` without `pc` or an `ldr`
@@ -413,6 +422,14 @@ with `tracer/build.sh` (`CROSS=` to point at another binutils); `patch_fw.py`
 takes the entry points, the parameter block's layout and the number of
 watchpoints from the offsets file. `tracer/emu_test.py` runs the blob's
 handlers under the unicorn emulator (`pip install unicorn`), access by
-access, and checks the ring: records, gaps, skips, waits and overrides.
+access, and checks the ring: records, gaps, skips, waits, overrides, TX
+descriptors and masked frame-header copies.
 `tracer/emu_chain_test.py` exercises DABT/PABT native chaining from an
-invalid `SP_abt` against the same blob and offsets.
+invalid `SP_abt` against the same blob and offsets. Run both at the A20's
+actual blob base, with the layout assertion on the second, after rebuilding:
+
+```sh
+TRACER_BASE=0x316100 python3 tracer/emu_test.py
+TRACER_BASE=0x316100 A20_LAYOUT=1 \
+    python3 tracer/emu_chain_test.py tracer/tracer.bin tracer/tracer.offsets
+```

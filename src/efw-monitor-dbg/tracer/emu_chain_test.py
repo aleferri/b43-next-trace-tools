@@ -3,6 +3,8 @@
 
 Run with r17's tracer.bin and offsets. With EXPECT_ENTRY_FAILURE=1, run against
 r16 to confirm that its initial push faults instead of reaching the stock stub.
+TRACER_BASE overrides the blob's base. A20_LAYOUT=1 also enforces the A20's
+early trampoline/abort-entry layout; use TRACER_BASE=0x316100 for its image.
 """
 import os
 import struct
@@ -16,8 +18,19 @@ OFF = sys.argv[2]
 OFF = dict(l.split("=") for l in open(OFF).read().split())
 OFF = {k: int(v, 0) for k, v in OFF.items()}
 EXPECT_ENTRY_FAILURE = os.environ.get("EXPECT_ENTRY_FAILURE") == "1"
-BASE, CODE = 0x300000, 0x200000
+A20_LAYOUT = os.environ.get("A20_LAYOUT") == "1"
+BASE = int(os.environ.get("TRACER_BASE", "0x300000"), 0)
+CODE = int(os.environ.get("TRACER_CODE", "0x200000"), 0)
 BAD_SP = 0xdead0000
+
+if A20_LAYOUT:
+    # The merged EFM3 state pushed these entries to 0x490/0x5c0/0x6c4 and
+    # broke the A20's native boot abort. Keep the handlers in r17's early
+    # region; the exact dabt/pabt offsets may move with instruction encoding.
+    assert OFF["tramp"] == OFF["stack_top"] == 0x178, OFF
+    assert OFF["dabt"] < 0x400 and OFF["pabt"] < 0x400, OFF
+    print("PASS A20 early-entry layout:",
+          ", ".join("%s=%#x" % (k, OFF[k]) for k in ("tramp", "dabt", "pabt")))
 
 uc = Uc(UC_ARCH_ARM, UC_MODE_THUMB)
 uc.mem_map(0x200000, 0x200000)

@@ -23,7 +23,8 @@ OFF = sys.argv[2] if len(sys.argv) > 2 else os.path.splitext(BLOB)[0] + ".offset
 OFF = dict(l.split("=") for l in open(OFF).read().split())
 OFF = {k: int(v, 0) for k, v in OFF.items()}
 
-BASE, RING, CODE, STACK = 0x300000, 0x310000, 0x200000, 0x380000
+BASE = int(os.environ.get("TRACER_BASE", "0x300000"), 0)
+RING, CODE, STACK = 0x310000, 0x200000, 0x380000
 D11 = 0x18001000
 REC = 20
 HDR = 52                    # EFM3
@@ -71,10 +72,14 @@ def hook(uc, addr, size, _):
 uc.hook_add(UC_HOOK_CODE, hook)
 
 
-def setup(skip_sel, block, records, rules=()):
+def setup(skip_sel, block, records, rules=(), txd=0, txd_copy=0):
     for k, v in (("p_ring", RING), ("p_ring_mask", records - 1),
                  ("p_fw_entry", CODE | 1), ("p_skip_sel", skip_sel),
-                 ("p_block", block),
+                 ("p_block", block), ("p_txd", txd),
+                 ("p_txd_max", 16), ("p_txd_bytes", txd_copy),
+                 ("p_txd_hdr", 128), ("p_txd_flen", 14),
+                 ("p_txd_lim", max(txd_copy, 130)),
+                 ("p_ram_lo", 0x200000), ("p_ram_hi", 0x400000),
                  ("p_stack_top", BASE + OFF["stack_top"])):
         p32(BASE + OFF[k], v)
     # rules: (addr, sel, selmask, selval, keep, add, or); the latch is tramp's
@@ -341,5 +346,36 @@ access(c + 0x30, STR(1, 0), D11 + 0x3fc, regs(r0=D11 + 0x3fc, r1=7))
 rs = records(0, r32(RING + 4), 16)
 check("gap: 1 skipped, 1 overridden, select 0x00010040",
       rs[1] == (0xffffffff, 0, 1, 0x00010040, 1))
+
+# 11. Two posted descriptors and a masked 802.11 header copied from the first
+# buffer. This exercises txq, the descriptor walk, txcopy, hdrlen and S_BUF.
+setup(skip_sel=0, block=0, records=64, txd=3, txd_copy=192)
+TXRING, TXBUF = 0x340000, 0x350000
+frame = bytearray((i * 7 + 3) & 0xff for i in range(160))
+struct.pack_into("<H", frame, 14, 36)       # 32 bytes past TX header + FCS
+struct.pack_into("<H", frame, 128, 0x0008)  # data, no QoS: 24-byte 802.11 header
+uc.mem_write(TXBUF, bytes(frame))
+uc.mem_write(TXRING, struct.pack("<4I", 0x80000000, 152, TXBUF, 0))
+uc.mem_write(TXRING + 16, struct.pack("<4I", 0x40000000, 8, TXBUF + 152, 0))
+c = CODE + 0x400
+access(c, STR(1, 0), D11 + 0xc0, regs(r0=D11 + 0xc0, r1=3))
+access(c + 0x10, STR(1, 0), D11 + 0x88, regs(r0=D11 + 0x88, r1=TXRING))
+access(c + 0x20, STR(1, 0), D11 + 0x84, regs(r0=D11 + 0x84, r1=TXRING + 32))
+head, tail, dropped, hdr = ring()
+rs = records(0, head, 64)
+check("TXD: access, two descriptors, frame summary and ten data records",
+      head == 16 and dropped == 0 and hdr[12] == 0)
+check("TXD descriptors carry queue 3, addresses and all four words",
+      rs[3] == (0xfe030000, 0x80000000, 152, TXBUF, 0) and
+      rs[4] == (0xfe030010, 0x40000000, 8, TXBUF + 152, 0))
+check("TXD frame summary has lengths, FC/header length and first descriptor",
+      rs[5] == (0xfc000098, 36, 32, 0x00180008, TXRING))
+expected = frame[:152]
+expected[132:150] = bytes(18)               # A1, A2 and A3 are private
+expected.extend(bytes(8))                    # zero to the last 16-byte record
+copied = b"".join(struct.pack("<4I", *r[1:]) for r in rs[6:16])
+check("TXD copied TX + 802.11 headers, masked addresses and padded to 16",
+      [r[0] for r in rs[6:16]] == [0xfd000000 + 16 * i for i in range(10)] and
+      copied == expected)
 
 sys.exit(0 if ok else 1)

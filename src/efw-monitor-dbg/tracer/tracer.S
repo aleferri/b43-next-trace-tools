@@ -107,36 +107,43 @@
 	.equ P_RAM_LO,		216
 	.equ P_RAM_HI,		220
 	.equ P_STACK_TOP,	224	/* absolute Abort stack, filled by patcher */
-	.equ S_PC,		228
-	.equ S_ADDR,		232
-	.equ S_INSN,		236
-	.equ S_RT,		240
-	.equ S_RT2,		244
-	.equ S_BP,		248
-	.equ S_IF,		252
-	.equ S_OBJSEL,		256
-	.equ S_PDROP,		260
-	.equ S_PSKIP,		264
-	.equ S_REAL,		268
-	.equ S_OVR,		272
-	.equ S_POVR,		276
-	.equ S_LDST,		280
-	.equ S_INDQ,		284
-	.equ S_WTAG,		288
-	.equ S_WNEW,		292
-	.equ S_WNEWF,		296
-	.equ S_WFS,		300
-	.equ S_WSUM,		304
-	.equ S_CFLEN,		308
-	.equ S_CMPDU,		312
-	.equ S_CFC,		316
-	.equ S_CAEND,		320
-	.equ S_CA4,		324
-	.equ S_CPAD,		328
-	.equ T_LAST,		332	/* 2 x 32 queues: the last TXINDEX, by its full address */
-	.equ T_BASE,		588	/* the ring's start; T_LAST + 256 */
-	.equ S_BUF,		844	/* 192 bytes: the copy of a frame */
-	.equ S_BUF_END,		1036
+
+/* The scratch state lives after pabt, not between the parameter block and
+ * the Abort stack. The A20 fails its native boot abort with the merged
+ * dabt/pabt entries at 0x5c0/0x6c4; keep them in the proven sub-0x400 r17
+ * region while retaining EFM3. All offsets remain relative to params (r7).
+ * Write each expression in full: older GNU as resolves chained forward .equ
+ * aliases incorrectly (an alias can become just its constant addend). */
+	.equ S_PC,		efm3_state - params
+	.equ S_ADDR,		efm3_state - params + 4
+	.equ S_INSN,		efm3_state - params + 8
+	.equ S_RT,		efm3_state - params + 12
+	.equ S_RT2,		efm3_state - params + 16
+	.equ S_BP,		efm3_state - params + 20
+	.equ S_IF,		efm3_state - params + 24
+	.equ S_OBJSEL,		efm3_state - params + 28
+	.equ S_PDROP,		efm3_state - params + 32
+	.equ S_PSKIP,		efm3_state - params + 36
+	.equ S_REAL,		efm3_state - params + 40
+	.equ S_OVR,		efm3_state - params + 44
+	.equ S_POVR,		efm3_state - params + 48
+	.equ S_LDST,		efm3_state - params + 52
+	.equ S_INDQ,		efm3_state - params + 56
+	.equ S_WTAG,		efm3_state - params + 60
+	.equ S_WNEW,		efm3_state - params + 64
+	.equ S_WNEWF,		efm3_state - params + 68
+	.equ S_WFS,		efm3_state - params + 72
+	.equ S_WSUM,		efm3_state - params + 76
+	.equ S_CFLEN,		efm3_state - params + 80
+	.equ S_CMPDU,		efm3_state - params + 84
+	.equ S_CFC,		efm3_state - params + 88
+	.equ S_CAEND,		efm3_state - params + 92
+	.equ S_CA4,		efm3_state - params + 96
+	.equ S_CPAD,		efm3_state - params + 100
+	.equ T_LAST,		efm3_state - params + 104	/* 2 x 32 queues */
+	.equ T_BASE,		efm3_state - params + 360	/* the ring's start */
+	.equ S_BUF,		efm3_state - params + 616	/* 192-byte frame copy */
+	.equ S_BUF_END,		efm3_state - params + 808
 
 	.equ O_ADDR,		0	/* the load's address; 0 ends the table */
 	.equ O_SEL,		4	/* select address, 0 for none */
@@ -210,7 +217,7 @@ p_txd_lim:	.word 0
 p_ram_lo:	.word 0			/* buffers and descriptors are read only here */
 p_ram_hi:	.word 0
 p_stack_top:	.word 0			/* absolute stack_top, filled by patcher */
-		.space S_BUF_END - S_PC	/* S_* and T_*: state, set by tramp */
+		.space 20		/* keep stack_top/tramp at r17's offset 0x178 */
 
 	.align 3
 	.space 128
@@ -741,6 +748,10 @@ pabt:
 	cpsie	f
 1:	pop	{r0-r12, lr}
 	ldr.w	pc, p_orig_pabt
+
+	.balign 8
+efm3_state:
+	.space S_BUF_END - S_PC	/* S_* and T_*: state, set by tramp */
 
 /* r3: a register number -> r0: its value in the interrupted code; SP and LR
  * from that code's mode. Clobbers r1, r2. Called from pabt's body only: the
