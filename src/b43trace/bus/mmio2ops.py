@@ -3,7 +3,7 @@
 Eight capture formats, the same device traffic:
 
     mmiotrace     the Linux kernel's mmiotrace text, taken on an x86 host
-                  (router-data/archer-t5e);
+                  (router-data/archer-t5e), including timestamped MARK lines;
     wl-mmio-trap  the binary records of device/wl-mmio-trap/, taken on a MIPS
                   big-endian router (router-data/vd625-agcombo/*.bin), or
                   on ARM by a trap that flags its device offsets;
@@ -131,13 +131,23 @@ def parse_mmiotrace(path):
     another mapping, another device's that the tracer caught too, are not
     the chip's."""
     base, bar0_map = BAR0, None
-    for line in open(path):
-        f = line.split()
-        if f[0] == "MAP" and bar0_map is None:
-            bar0_map, base = f[2], int(f[3], 16)
-        if f[0] not in ("R", "W") or (bar0_map is not None and f[3] != bar0_map):
-            continue
-        yield Op(float(f[2]), f[0], int(f[1]), int(f[4], 16) - base, int(f[5], 16))
+    with open(path) as capture:
+        for line in capture:
+            f = line.split()
+            if not f:
+                continue
+            if f[0] == "MARK":
+                # Markers have no map id. Keep them even before the first MAP.
+                parts = line.split(None, 2)
+                if len(parts) >= 2 and re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", parts[1]):
+                    text = parts[2].rstrip("\n") if len(parts) == 3 else ""
+                    yield Op(float(parts[1]), "M", 0, 0, text)
+                continue
+            if f[0] == "MAP" and bar0_map is None:
+                bar0_map, base = f[2], int(f[3], 16)
+            if f[0] not in ("R", "W") or (bar0_map is not None and f[3] != bar0_map):
+                continue
+            yield Op(float(f[2]), f[0], int(f[1]), int(f[4], 16) - base, int(f[5], 16))
 
 
 # struct wl_mmio_rec of device/wl-mmio-trap/wl_mmio_trap_main.c, packed, big-endian.
