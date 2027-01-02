@@ -558,7 +558,7 @@ class Decoder:
     def decode(self, ops):
         for op in ops:
             if op.kind == "M":
-                yield from ((op.ts, o) for o in self.flush_bulk())
+                yield from self.flush_timed_bulk()
                 yield op.ts, f"MARK '{op.val}'"
                 continue
             if op.kind == "D":
@@ -582,7 +582,7 @@ class Decoder:
             for out in self.classify(op):
                 yield op.ts, out
             self.after(op)
-        yield from self.flush_bulk()
+        yield from self.flush_timed_bulk()
 
     def classify(self, op):
         o = op.off
@@ -684,7 +684,7 @@ class Decoder:
             addr = idx
         if op.width == 4 and autoinc:
             self.objaddr += 1
-            yield from self.bulk_add(cls, sel, addr, op.val)
+            yield from self.bulk_add(cls, sel, addr, (op.ts, op.val))
             return
         yield from self.flush_bulk()
         yield from self.obj_ops(cls, sel, addr, op.val, op.width)
@@ -715,15 +715,21 @@ class Decoder:
                      "next": addr + step}
 
     def flush_bulk(self):
+        for _, line in self.flush_timed_bulk():
+            yield line
+
+    def flush_timed_bulk(self):
+        """Date collapsed runs at the last access, expanded words individually."""
         b, self.bulk = self.bulk, None
         if not b:
             return
         step = 4 if b["sel"] == SHM_SEL else 1
         if len(b["vals"]) >= self.bulk_min:
-            yield f"{b['cls'].replace('.', '.BULK')[:-1]} addr=0x{b['addr']:04x} len={len(b['vals'])} width=32 sel=0x{b['sel'] << 16:x}"
+            yield b["vals"][-1][0], f"{b['cls'].replace('.', '.BULK')[:-1]} addr=0x{b['addr']:04x} len={len(b['vals'])} width=32 sel=0x{b['sel'] << 16:x}"
             return
-        for i, v in enumerate(b["vals"]):
-            yield from self.obj_ops(b["cls"], b["sel"], b["addr"] + i * step, v, 4)
+        for i, (ts, v) in enumerate(b["vals"]):
+            for line in self.obj_ops(b["cls"], b["sel"], b["addr"] + i * step, v, 4):
+                yield ts, line
 
 
 def hexw(op):
