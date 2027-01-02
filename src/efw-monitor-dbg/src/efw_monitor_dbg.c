@@ -166,6 +166,10 @@ static const char * const dhd_hooks[] = {
 static struct module *dhd_mod;	/* hooked */
 static int closed_by = -1;	/* the hook that last closed the gate */
 static bool read_allow;		/* root confirmed a healthy, live selected radio */
+static int *dhd_timeout_msec;	/* dhd's dhd_ioctl_timeout_msec, when hooked */
+static int ioctl_timeout_ms;	/* dhd: set the ioctl response timeout after read_allow; 0 leaves it */
+module_param(ioctl_timeout_ms, int, 0444);
+MODULE_PARM_DESC(ioctl_timeout_ms, "dhd: after read_allow=1 validation, set dhd_ioctl_timeout_msec to this many ms (0 leaves it unchanged; valid 1000..300000)");
 
 #ifdef CONFIG_ARM64
 /* dhd's perim lock helpers, resolved when dhd is scanned. */
@@ -285,16 +289,25 @@ struct dhd_scan {
 	bool full;
 	unsigned long perim_lock;
 	unsigned long perim_unlock;
+	unsigned long timeout;
 };
 
 static int dhd_scan_sym(void *data, const char *s, struct module *mod, unsigned long a)
 {
 	struct dhd_scan *d = data;
-	unsigned long text = (unsigned long)d->mod->module_core;
+	unsigned long core = (unsigned long)d->mod->module_core;
+	unsigned long text = core;
 	unsigned int i, j;
 	size_t len;
 
-	if (mod != d->mod || a < text || a >= text + d->mod->core_text_size)
+	if (mod != d->mod)
+		return 0;
+	if (!strcmp(s, "dhd_ioctl_timeout_msec")) {
+		if (a >= core && a < core + d->mod->core_size)
+			d->timeout = a;
+		return 0;
+	}
+	if (a < text || a >= text + d->mod->core_text_size)
 		return 0;
 	if (!strcmp(s, "dhd_perim_lock"))
 		d->perim_lock = a;
@@ -571,6 +584,13 @@ static void dhd_patch(struct module *mod)
 	}
 	__module_get(THIS_MODULE);	/* dhd runs our trampolines */
 	dhd_mod = mod;
+	dhd_timeout_msec = (int *)d->timeout;
+	if (dhd_timeout_msec)
+		pr_info(DRV ": dhd_ioctl_timeout_msec at %p, %d ms\n",
+			dhd_timeout_msec, READ_ONCE(*dhd_timeout_msec));
+	else if (ioctl_timeout_ms)
+		pr_err(DRV ": %s: dhd_ioctl_timeout_msec not found; read_allow will refuse\n",
+		       mod->name);
 	pr_info(DRV ": %s hooked, %u functions\n", mod->name, d->n);
 out:
 	kfree(d);
@@ -611,6 +631,7 @@ static int dhd_module_event(struct notifier_block *nb, unsigned long ev, void *d
 		t->failed = false;
 		read_allow = false;
 		closed_by = -1;
+		dhd_timeout_msec = NULL;
 		spin_unlock_irqrestore(&t->gate, flags);
 		pr_info(DRV ": dhd GOING: gate closed, read_allow=0\n");
 		dhd_mod = NULL;
@@ -625,6 +646,8 @@ static int read_allow_set(const char *val, const struct kernel_param *kp)
 	unsigned long flags;
 	const char *why = NULL;
 	bool enable;
+	bool timeout_changed = false;
+	int old_timeout = 0;
 	int rc;
 
 	rc = strtobool(val, &enable);
@@ -648,6 +671,8 @@ static int read_allow_set(const char *val, const struct kernel_param *kp)
 	spin_lock_irqsave(&t->gate, flags);
 	if (!dhd_mod)
 		why = "dhd is not hooked";
+	else if (ioctl_timeout_ms && !dhd_timeout_msec)
+		why = "dhd_ioctl_timeout_msec is missing; cannot set the requested ioctl timeout";
 	else if (!t->live)
 		why = "dhd is not LIVE";
 	else if (t->failed)
@@ -659,6 +684,11 @@ static int read_allow_set(const char *val, const struct kernel_param *kp)
 	else if (!pci_is_enabled(t->pdev) || t->pdev->current_state != PCI_D0)
 		why = "the selected PCI device is disabled or not in D0";
 	if (!why) {
+		if (ioctl_timeout_ms) {
+			old_timeout = READ_ONCE(*dhd_timeout_msec);
+			WRITE_ONCE(*dhd_timeout_msec, ioctl_timeout_ms);
+			timeout_changed = true;
+		}
 		read_allow = true;
 		t->running = true;
 	}
@@ -667,6 +697,9 @@ static int read_allow_set(const char *val, const struct kernel_param *kp)
 		pr_err(DRV ": read_allow=1 refused: %s\n", why);
 		return -EPERM;
 	}
+	if (timeout_changed)
+		pr_info(DRV ": dhd ioctl resp timeout %d -> %d ms\n",
+			old_timeout, ioctl_timeout_ms);
 	pr_info(DRV ": read_allow=1 after external health validation; gate open\n");
 	return 0;
 }
@@ -1205,6 +1238,11 @@ static int __init efw_monitor_dbg_init(void)
 {
 	int rc = -EINVAL;
 
+	if (ioctl_timeout_ms && (!dhd ||
+	    ioctl_timeout_ms < 1000 || ioctl_timeout_ms > 300000)) {
+		pr_err(DRV ": ioctl_timeout_ms must be 0 or 1000..300000 with dhd=1\n");
+		return -EINVAL;
+	}
 	if (!ring || (ring & 3)) {
 		pr_err(DRV ": ring= is required, 4-byte aligned\n");
 		return -EINVAL;

@@ -329,6 +329,21 @@ lock held. Keeping `read_allow=0` during load, soak and `wl` checks and
 enabling it only after external health validation is the safe operating
 order.
 
+`ioctl_timeout_ms` (default 0) is an optional read-only module parameter for
+dhd capture with full-ring backpressure. The hook scan also resolves dhd's
+writable data symbol `dhd_ioctl_timeout_msec` inside the module core. Once
+every `read_allow=1` gate and radio health check succeeds, and only then, the
+module writes the requested 1000..300000 ms value, logs
+`s: dhd ioctl resp timeout <old> -> <new> ms`, and opens the gate. If the
+parameter is set and the symbol is missing, `read_allow=1` is refused. This
+is needed because a full ring makes the firmware poll the ring tail with IRQ
+and FIQ masked while the host drains the ring; that stall can exceed dhd's
+2000 ms ioctl response timeout and fail `wl` with `-110`. Raising only the
+response timeout lets the pending ioctl complete without dropped records;
+waits are counted and accepted. dhd resets the variable to 2000 ms during
+load and suspend, so the module applies it on each capture boot after sync;
+the stock `dhd.ko` file is never modified.
+
 After an active-watchpoint trace, stop readers and unload `dhd` and the
 monitor using the capture order, then cold-power-cycle the router. The host
 cannot quiesce the dongle's CP14 debug state; reloading stock firmware on the
