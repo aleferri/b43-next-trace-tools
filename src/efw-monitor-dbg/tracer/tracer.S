@@ -106,36 +106,44 @@
 	.equ P_TXD_LIM,		212	/* bytes of a buffer read, at most */
 	.equ P_RAM_LO,		216
 	.equ P_RAM_HI,		220
-	.equ S_PC,		224
-	.equ S_ADDR,		228
-	.equ S_INSN,		232
-	.equ S_RT,		236
-	.equ S_RT2,		240
-	.equ S_BP,		244
-	.equ S_IF,		248
-	.equ S_OBJSEL,		252
-	.equ S_PDROP,		256
-	.equ S_PSKIP,		260
-	.equ S_REAL,		264
-	.equ S_OVR,		268
-	.equ S_POVR,		272
-	.equ S_LDST,		276
-	.equ S_INDQ,		280
-	.equ S_WTAG,		284
-	.equ S_WNEW,		288
-	.equ S_WNEWF,		292
-	.equ S_WFS,		296
-	.equ S_WSUM,		300
-	.equ S_CFLEN,		304
-	.equ S_CMPDU,		308
-	.equ S_CFC,		312
-	.equ S_CAEND,		316
-	.equ S_CA4,		320
-	.equ S_CPAD,		324
-	.equ T_LAST,		328	/* 2 x 32 queues: the last TXINDEX, by its full address */
-	.equ T_BASE,		584	/* the ring's start; T_LAST + 256 */
-	.equ S_BUF,		840	/* 192 bytes: the copy of a frame */
-	.equ S_BUF_END,		1032
+	.equ P_STACK_TOP,	224	/* absolute Abort stack, filled by patcher */
+
+/* The scratch state lives after pabt, not between the parameter block and
+ * the Abort stack. The A20 fails its native boot abort with the merged
+ * dabt/pabt entries at 0x5c0/0x6c4; keep them in the proven sub-0x400 r17
+ * region while retaining EFM3. All offsets remain relative to params (r7).
+ * Write each expression in full: older GNU as resolves chained forward .equ
+ * aliases incorrectly (an alias can become just its constant addend). */
+	.equ S_PC,		efm3_state - params
+	.equ S_ADDR,		efm3_state - params + 4
+	.equ S_INSN,		efm3_state - params + 8
+	.equ S_RT,		efm3_state - params + 12
+	.equ S_RT2,		efm3_state - params + 16
+	.equ S_BP,		efm3_state - params + 20
+	.equ S_IF,		efm3_state - params + 24
+	.equ S_OBJSEL,		efm3_state - params + 28
+	.equ S_PDROP,		efm3_state - params + 32
+	.equ S_PSKIP,		efm3_state - params + 36
+	.equ S_REAL,		efm3_state - params + 40
+	.equ S_OVR,		efm3_state - params + 44
+	.equ S_POVR,		efm3_state - params + 48
+	.equ S_LDST,		efm3_state - params + 52
+	.equ S_INDQ,		efm3_state - params + 56
+	.equ S_WTAG,		efm3_state - params + 60
+	.equ S_WNEW,		efm3_state - params + 64
+	.equ S_WNEWF,		efm3_state - params + 68
+	.equ S_WFS,		efm3_state - params + 72
+	.equ S_WSUM,		efm3_state - params + 76
+	.equ S_CFLEN,		efm3_state - params + 80
+	.equ S_CMPDU,		efm3_state - params + 84
+	.equ S_CFC,		efm3_state - params + 88
+	.equ S_CAEND,		efm3_state - params + 92
+	.equ S_CA4,		efm3_state - params + 96
+	.equ S_CPAD,		efm3_state - params + 100
+	.equ T_LAST,		efm3_state - params + 104	/* 2 x 32 queues */
+	.equ T_BASE,		efm3_state - params + 360	/* the ring's start */
+	.equ S_BUF,		efm3_state - params + 616	/* 192-byte frame copy */
+	.equ S_BUF_END,		efm3_state - params + 808
 
 	.equ O_ADDR,		0	/* the load's address; 0 ends the table */
 	.equ O_SEL,		4	/* select address, 0 for none */
@@ -185,7 +193,7 @@
 _start:
 	.global params, p_ring, p_ring_mask
 	.global p_orig_dabt, p_orig_pabt, p_fw_entry, p_watch, p_watch_end
-	.global p_skip_sel, p_block, p_ovr, p_ovr_end
+	.global p_skip_sel, p_block, p_ovr, p_ovr_end, p_stack_top, stack_top
 	.global p_txd, p_txd_max, p_txd_bytes, p_txd_hdr, p_txd_flen, p_txd_lim
 	.global p_ram_lo, p_ram_hi
 params:		.word 0x334d4645	/* 'EFM3'; the patcher fills the rest */
@@ -208,11 +216,31 @@ p_txd_flen:	.word 0			/* where the TX header's frame length is */
 p_txd_lim:	.word 0
 p_ram_lo:	.word 0			/* buffers and descriptors are read only here */
 p_ram_hi:	.word 0
-		.space S_BUF_END - S_PC	/* S_* and T_*: state, set by tramp */
+p_stack_top:	.word 0			/* absolute stack_top, filled by patcher */
+		.space 20		/* keep stack_top/tramp at r17's offset 0x178 */
 
 	.align 3
 	.space 128
 stack_top:
+
+/* The stock handlers clobber SP_abt while building their SVC exception frame,
+ * and the patched vectors are live before tramp's one-time stack setup. Load
+ * our stack pointer directly from its absolute parameter on every entry. This
+ * preserves r0-r12 and NZCV and needs no usable Abort stack before the push.
+ */
+/* Both vector labels are 4-byte aligned, so cpsid is at +0 and the literal
+ * load at +2: its Thumb PC base is align(.Lload_sp + 4, 4) = .Lload_sp + 2. */
+	.macro abort_entry with_lr=0
+	cpsid	if
+.Lload_sp\@:
+	ldr.w	sp, [pc, #(p_stack_top - .Lload_sp\@ - 2)]
+	.if \with_lr
+	push	{r0-r12, lr}
+	.else
+	push	{r0-r12}
+	.endif
+	adr	r7, params
+	.endm
 
 /* The reset word branches here before the firmware's startup, which sets up
  * the FIQ, IRQ and SVC stacks but not Abort's: the handlers use this one. */
@@ -226,8 +254,12 @@ tramp:
 	cps	#0x13
 	isb
 
+	movw	r0, #0x31aa		/* ~CORESIGHT_UNLOCK: clear the OS Lock */
+	movt	r0, #0x3a53
+	mcr	p14, 0, r0, c1, c0, 4	/* DBGOSLAR */
+	isb
 	movs	r0, #0
-	mcr	p14, 0, r0, c1, c0, 4	/* DBGOSLAR: clear the OS Lock */
+	mcr	p14, 0, r0, c0, c7, 0	/* DBGVCR: no vector catch */
 	isb
 	add	r1, r7, #S_PC		/* all state 0, the tables too */
 	add	r2, r7, #S_BUF_END
@@ -245,16 +277,26 @@ tramp:
 	adds	r1, r1, #32
 	cmp	r1, r2
 	blo	1b
-	mcr	p14, 0, r0, c0, c0, 5	/* DBGBCR0 off */
+	movs	r0, #0
+	.irp	i, 0, 1, 2, 3, 4, 5	/* the A7 has six breakpoints */
+	mcr	p14, 0, r0, c0, c\i, 4	/* DBGBVRn */
+	mcr	p14, 0, r0, c0, c\i, 5	/* DBGBCRn */
+	.endr
 	.irp	i, 0, 1, 2, 3		/* the A7 has four watchpoints */
+	mcr	p14, 0, r0, c0, c\i, 6	/* DBGWVRn */
+	mcr	p14, 0, r0, c0, c\i, 7	/* DBGWCRn */
+	.endr
+	isb
+	mrc	p14, 0, r0, c0, c1, 0	/* DBGDSCRint */
+	orr	r0, r0, #0x8000		/* MDBGen: monitor-mode debug */
+	mcr	p14, 0, r0, c0, c2, 2	/* DBGDSCRext */
+	isb
+	.irp	i, 0, 1, 2, 3
 	ldr	r0, [r7, #P_WATCH + 8 * \i]
 	mcr	p14, 0, r0, c0, c\i, 6	/* DBGWVRn */
 	ldr	r0, [r7, #P_WATCH + 8 * \i + 4]
 	mcr	p14, 0, r0, c0, c\i, 7	/* DBGWCRn */
 	.endr
-	mrc	p14, 0, r0, c0, c2, 2	/* DBGDSCRext */
-	orr	r0, r0, #0x8000		/* MDBGen: monitor-mode debug */
-	mcr	p14, 0, r0, c0, c2, 2
 	isb
 
 	ldr	r1, [r7, #P_RING]	/* publish an empty ring, magic last */
@@ -270,7 +312,7 @@ tramp:
 	str	r0, [r1, #R_TXD_LOST]
 	ldr	r0, [r7, #P_RING_MASK]
 	str	r0, [r1, #R_MASK]
-	mrc	p14, 0, r0, c0, c2, 2	/* did MDBGen stick */
+	mrc	p14, 0, r0, c0, c1, 0	/* did MDBGen stick */
 	str	r0, [r1, #R_DSCR]
 	mrc	p14, 0, r0, c7, c14, 6	/* DBGAUTHSTATUS: is debug allowed at all */
 	str	r0, [r1, #R_AUTH]
@@ -284,12 +326,11 @@ tramp:
 
 /* Vector +0x10. The access has NOT happened yet. FIQ is not masked on abort
  * entry; it is masked first, so nothing can nest a Data Abort over LR_abt. */
+	.balign 4
 	.global dabt
 	.type dabt, %function
 dabt:
-	cpsid	if
-	push	{r0-r12}
-	adr	r7, params
+	abort_entry
 	mrc	p15, 0, r0, c5, c0, 0	/* DFSR */
 	and	r1, r0, #0xf
 	ubfx	r2, r0, #10, #1
@@ -332,7 +373,7 @@ dabt:
 	tst	r5, #2
 	ite	eq
 	moveq	r6, #0x67		/* DBGBCR: E, PMC=11, BAS=0b0011 */
-	movne	r6, #0x187		/* BAS=0b1100: the upper halfword */
+	movwne	r6, #0x187		/* BAS=0b1100: the upper halfword */
 	b	.Ldabt_step
 .Ldabt_arm:
 	ldr	r2, [r1]
@@ -410,12 +451,11 @@ dabt:
 
 /* Vector +0x0c. If this is the breakpoint we armed, the access HAS happened.
  * The registers of the interrupted code are on the stack, r0 first, then LR. */
+	.balign 4
 	.global pabt
 	.type pabt, %function
 pabt:
-	cpsid	if
-	push	{r0-r12, lr}
-	adr	r7, params
+	abort_entry 1
 	mrc	p15, 0, r0, c5, c0, 1	/* IFSR */
 	and	r1, r0, #0xf
 	ubfx	r2, r0, #10, #1
@@ -708,6 +748,10 @@ pabt:
 	cpsie	f
 1:	pop	{r0-r12, lr}
 	ldr.w	pc, p_orig_pabt
+
+	.balign 8
+efm3_state:
+	.space S_BUF_END - S_PC	/* S_* and T_*: state, set by tramp */
 
 /* r3: a register number -> r0: its value in the interrupted code; SP and LR
  * from that code's mode. Clobbers r1, r2. Called from pabt's body only: the
