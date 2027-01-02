@@ -164,6 +164,11 @@ needed by hand for a gate. The comparison itself is `test/unit/compare.py`
 
 ## Device side
 
+On x86, run `sh device/mmiotrace.sh [output [buffer-MiB]]` with tracefs
+recording enabled and the nop tracer selected. Use a fresh output path.
+The defaults are `trace.log` and 64 MiB on CPU 0. Stop with Ctrl-C and
+restore the previous CPU 0 buffer size separately.
+
 Under `device/`, each with its README:
 
 - `wl-diag/`: the kernel module that hooks the stock `wl` driver's hardware
