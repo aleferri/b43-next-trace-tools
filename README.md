@@ -70,6 +70,12 @@ needed by hand for a gate. The comparison itself is `test/unit/compare.py`
   config writes: there it is known, and the other cores' accesses are
   `CORE.*`. `--erom` lists the cores, `--srom` writes the SROM words.
   A 32-bit shared-memory access is split low half first.
+  For x86, keep the PCIDEV and MAP records. If more than one device
+  matches, pass the physical base of the desired mapping with
+  `--bar0 0xa0200000` (example). Timestamped MARK records survive decoding.
+  For a pipe, specify `--format mmiotrace /dev/stdin` to skip format
+  probing. Automatic BAR selection replays the stream from a temporary
+  file. Supplying `--bar0` avoids the second pass.
 - **wlmmio2ops** decodes the records of `wl-mmio-patch`, one radio of a BCA
   SoC at a time, into the same vocabulary, with the function that made each
   access (`fn=`). The cores come from the EROM the driver read. The ones

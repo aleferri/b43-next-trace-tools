@@ -3,7 +3,7 @@
 Eight capture formats, the same device traffic:
 
     mmiotrace     the Linux kernel's mmiotrace text, taken on an x86 host
-                  (router-data/archer-t5e);
+                  (router-data/archer-t5e), including timestamped MARK lines;
     wl-mmio-trap  the binary records of device/wl-mmio-trap/, taken on a MIPS
                   big-endian router (router-data/vd625-agcombo/*.bin), or
                   on ARM by a trap that flags its device offsets;
@@ -57,8 +57,11 @@ import argparse
 import collections
 import datetime
 import re
+import shutil
 import struct
 import sys
+import tempfile
+from contextlib import ExitStack
 
 BAR0 = 0xfe400000
 BAR0_SIZE = 0x4000
@@ -125,19 +128,89 @@ WRAP_NAMES = {
 Op = collections.namedtuple("Op", "ts kind width off val")
 
 
-def parse_mmiotrace(path):
-    """Accesses of an mmiotrace capture. BAR0 is where its first MAP line put
-    it, or the archer-t5e's BAR0 if the capture has none; the accesses of
-    another mapping, another device's that the tracer caught too, are not
-    the chip's."""
-    base, bar0_map = BAR0, None
-    for line in open(path):
-        f = line.split()
-        if f[0] == "MAP" and bar0_map is None:
-            bar0_map, base = f[2], int(f[3], 16)
-        if f[0] not in ("R", "W") or (bar0_map is not None and f[3] != bar0_map):
+def _mmio_records(capture):
+    minimum = {"PCIDEV": 5, "MAP": 4, "UNMAP": 3, "R": 6, "W": 6}
+    for number, line in enumerate(capture, 1):
+        fields = line.split()
+        if not fields:
             continue
-        yield Op(float(f[2]), f[0], int(f[1]), int(f[4], 16) - base, int(f[5], 16))
+        if len(fields) < minimum.get(fields[0], 0):
+            raise ValueError(f"truncated {fields[0]} on line {number}")
+        yield fields, line
+
+
+def _mapped_bar0(capture):
+    """Match a Broadcom PCI BAR0 to a MAP, even when BAR2 came first."""
+    bars, maps, used = set(), set(), set()
+    active = {}
+    for f, _ in _mmio_records(capture):
+        if f[0] == "PCIDEV" and f[2].lower().startswith("14e4"):
+            bar = int(f[4], 16)
+            if bar and not bar & 1:  # memory BAR, low four bits are flags
+                bars.add(bar & ~0xf)
+        elif f[0] == "MAP":
+            active[f[2]] = int(f[3], 16)
+            maps.add(active[f[2]])
+        elif f[0] == "UNMAP":
+            active.pop(f[2], None)
+        elif f[0] in ("R", "W") and f[3] in active:
+            used.add(active[f[3]])
+
+    matches = bars & maps
+    if len(matches) > 1:
+        matches &= used
+        if len(matches) != 1:
+            raise ValueError("ambiguous Broadcom BAR0 mappings; specify --bar0")
+    if matches:
+        return next(iter(matches))
+    if bars and maps:
+        raise ValueError("no Broadcom BAR0 mapped; check PCIDEV or specify --bar0")
+    if len(maps) > 1 and len(used) != 1:
+        raise ValueError("ambiguous mappings without PCI metadata; specify --bar0")
+    return next(iter(used or maps), None)
+
+
+def parse_mmiotrace(path, bar0=None):
+    """Track live map IDs for BAR0. Keep the archer-t5e fallback without MAPs."""
+    with open(path) as capture, ExitStack() as stack:
+        if bar0 is None:
+            # Pipes cannot rewind for the second pass. Keep the raw trace
+            # out of memory and leave explicit BAR selection single-pass.
+            if not capture.seekable():
+                replay = stack.enter_context(tempfile.TemporaryFile(mode="w+t"))
+                shutil.copyfileobj(capture, replay)
+                replay.seek(0)
+                capture = replay
+            bar0 = _mapped_bar0(capture)
+            capture.seek(0)
+        active = {}
+        mapped = matched = False
+        for f, line in _mmio_records(capture):
+            if f[0] == "MARK":
+                # Markers have no map id. Keep them even before the first MAP.
+                parts = line.split(None, 2)
+                if len(parts) >= 2 and re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", parts[1]):
+                    text = parts[2].rstrip("\n") if len(parts) == 3 else ""
+                    yield Op(float(parts[1]), "M", 0, 0, text)
+                continue
+            if f[0] == "MAP":
+                mapped = True
+                active.pop(f[2], None)
+                if int(f[3], 16) == bar0:
+                    matched = True
+                    active[f[2]] = int(f[5], 16) if len(f) >= 6 else None
+            elif f[0] == "UNMAP":
+                active.pop(f[2], None)
+            elif f[0] in ("R", "W") and (f[3] in active or (not mapped and bar0 is None)):
+                base = BAR0 if bar0 is None else bar0
+                width, offset = int(f[1]), int(f[4], 16) - base
+                length = active.get(f[3])
+                if mapped and (offset < 0 or width <= 0 or
+                               (length is not None and offset + width > length)):
+                    raise ValueError(f"access at {f[4]} outside MAP {f[3]}")
+                yield Op(float(f[2]), f[0], width, offset, int(f[5], 16))
+        if bar0 is not None and not matched:
+            raise ValueError("requested BAR0 has no matching MAP")
 
 
 # struct wl_mmio_rec of device/wl-mmio-trap/wl_mmio_trap_main.c, packed, big-endian.
@@ -485,7 +558,7 @@ class Decoder:
     def decode(self, ops):
         for op in ops:
             if op.kind == "M":
-                yield from ((op.ts, o) for o in self.flush_bulk())
+                yield from self.flush_timed_bulk()
                 yield op.ts, f"MARK '{op.val}'"
                 continue
             if op.kind == "D":
@@ -509,7 +582,7 @@ class Decoder:
             for out in self.classify(op):
                 yield op.ts, out
             self.after(op)
-        yield from self.flush_bulk()
+        yield from self.flush_timed_bulk()
 
     def classify(self, op):
         o = op.off
@@ -611,7 +684,7 @@ class Decoder:
             addr = idx
         if op.width == 4 and autoinc:
             self.objaddr += 1
-            yield from self.bulk_add(cls, sel, addr, op.val)
+            yield from self.bulk_add(cls, sel, addr, (op.ts, op.val))
             return
         yield from self.flush_bulk()
         yield from self.obj_ops(cls, sel, addr, op.val, op.width)
@@ -642,15 +715,21 @@ class Decoder:
                      "next": addr + step}
 
     def flush_bulk(self):
+        for _, line in self.flush_timed_bulk():
+            yield line
+
+    def flush_timed_bulk(self):
+        """Date collapsed runs at the last access, expanded words individually."""
         b, self.bulk = self.bulk, None
         if not b:
             return
         step = 4 if b["sel"] == SHM_SEL else 1
         if len(b["vals"]) >= self.bulk_min:
-            yield f"{b['cls'].replace('.', '.BULK')[:-1]} addr=0x{b['addr']:04x} len={len(b['vals'])} width=32 sel=0x{b['sel'] << 16:x}"
+            yield b["vals"][-1][0], f"{b['cls'].replace('.', '.BULK')[:-1]} addr=0x{b['addr']:04x} len={len(b['vals'])} width=32 sel=0x{b['sel'] << 16:x}"
             return
-        for i, v in enumerate(b["vals"]):
-            yield from self.obj_ops(b["cls"], b["sel"], b["addr"] + i * step, v, 4)
+        for i, (ts, v) in enumerate(b["vals"]):
+            for line in self.obj_ops(b["cls"], b["sel"], b["addr"] + i * step, v, 4):
+                yield ts, line
 
 
 def hexw(op):
@@ -742,6 +821,8 @@ def main():
                     help="expand auto-increment runs into single OBJ ops")
     ap.add_argument("--mark-windows", action="store_true",
                     help="emit a WIN line where the sliding window is inferred to move")
+    ap.add_argument("--bar0", type=lambda x: int(x, 0),
+                    help="mmiotrace: select a mapped physical BAR0 address explicitly")
     ap.add_argument("--d11", type=lambda x: int(x, 0), default=0x18001000,
                     help="efw: the d11 core's base (default 0x18001000)")
     ap.add_argument("--keep-delay", action="store_true",
@@ -749,10 +830,17 @@ def main():
     args = ap.parse_args()
 
     fmt = args.format or guess_format(args.trace)
+    if args.bar0 is not None and fmt != "mmiotrace":
+        ap.error("--bar0 requires mmiotrace")
     if args.keep_delay:
         if fmt not in ("bpftrace", "ftrace", "wl-diag"):
             ap.error(f"--keep-delay: {fmt} captures do not record osl_delay")
         ops = list(PARSERS[fmt](args.trace, keep_delay=True))
+    elif fmt == "mmiotrace":
+        try:
+            ops = list(parse_mmiotrace(args.trace, args.bar0))
+        except ValueError as exc:
+            ap.error(str(exc))
     elif fmt == "efw":
         ops = list(parse_efw(args.trace, args.d11))
     else:
