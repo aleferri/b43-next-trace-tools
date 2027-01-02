@@ -128,15 +128,23 @@ WRAP_NAMES = {
 Op = collections.namedtuple("Op", "ts kind width off val")
 
 
+def _mmio_records(capture):
+    minimum = {"PCIDEV": 5, "MAP": 4, "UNMAP": 3, "R": 6, "W": 6}
+    for number, line in enumerate(capture, 1):
+        fields = line.split()
+        if not fields:
+            continue
+        if len(fields) < minimum.get(fields[0], 0):
+            raise ValueError(f"truncated {fields[0]} on line {number}")
+        yield fields, line
+
+
 def _mapped_bar0(capture):
     """Match a Broadcom PCI BAR0 to a MAP, even when BAR2 came first."""
     bars, maps, used = set(), set(), set()
     active = {}
-    for line in capture:
-        f = line.split(None, 5)
-        if not f:
-            continue
-        if f[0] == "PCIDEV" and len(f) >= 5 and f[2].lower().startswith("14e4"):
+    for f, _ in _mmio_records(capture):
+        if f[0] == "PCIDEV" and f[2].lower().startswith("14e4"):
             bar = int(f[4], 16)
             if bar and not bar & 1:  # memory BAR, low four bits are flags
                 bars.add(bar & ~0xf)
@@ -175,12 +183,9 @@ def parse_mmiotrace(path, bar0=None):
                 capture = replay
             bar0 = _mapped_bar0(capture)
             capture.seek(0)
-        active = set()
+        active = {}
         mapped = matched = False
-        for line in capture:
-            f = line.split()
-            if not f:
-                continue
+        for f, line in _mmio_records(capture):
             if f[0] == "MARK":
                 # Markers have no map id. Keep them even before the first MAP.
                 parts = line.split(None, 2)
@@ -190,15 +195,20 @@ def parse_mmiotrace(path, bar0=None):
                 continue
             if f[0] == "MAP":
                 mapped = True
-                active.discard(f[2])
+                active.pop(f[2], None)
                 if int(f[3], 16) == bar0:
                     matched = True
-                    active.add(f[2])
+                    active[f[2]] = int(f[5], 16) if len(f) >= 6 else None
             elif f[0] == "UNMAP":
-                active.discard(f[2])
+                active.pop(f[2], None)
             elif f[0] in ("R", "W") and (f[3] in active or (not mapped and bar0 is None)):
                 base = BAR0 if bar0 is None else bar0
-                yield Op(float(f[2]), f[0], int(f[1]), int(f[4], 16) - base, int(f[5], 16))
+                width, offset = int(f[1]), int(f[4], 16) - base
+                length = active.get(f[3])
+                if mapped and (offset < 0 or width <= 0 or
+                               (length is not None and offset + width > length)):
+                    raise ValueError(f"access at {f[4]} outside MAP {f[3]}")
+                yield Op(float(f[2]), f[0], width, offset, int(f[5], 16))
         if bar0 is not None and not matched:
             raise ValueError("requested BAR0 has no matching MAP")
 

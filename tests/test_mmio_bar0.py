@@ -58,3 +58,15 @@ class Mapping(unittest.TestCase):
                 stream.write(text)
             with os.fdopen(reader) as pipe, patch("builtins.open", return_value=pipe):
                 self.assertEqual(list(parse_mmiotrace("fixture", base)), expected)
+
+    def test_truncated_records(self):
+        for record in ["MAP 1", "UNMAP", "R 4", "W 4 1 2", "PCIDEV 0"]:
+            for base in [None, 0xa0200000]:
+                with self.subTest(record=record, base=base):
+                    with self.assertRaisesRegex(ValueError, "line 2"):
+                        parse(BAR0_MAP + record, base)
+
+    def test_mapping_bounds(self):
+        for address in ["0xa01ffffc", "0xa0203ffe"]:
+            with self.assertRaisesRegex(ValueError, "outside"):
+                parse(BAR0_MAP + READ.replace("0xa0200004", address))
